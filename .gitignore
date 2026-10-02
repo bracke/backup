@@ -1,3 +1,5 @@
+*.ali
+
 /obj/
 /bin/
 /alire/

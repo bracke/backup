@@ -1005,6 +1005,7 @@ begin
    Require_Text ("tools/src/check_cli_surface.adb", "docs/CLI_SURFACE.md");
    Require_Text ("tools/src/check_cli_surface.adb", "generated CLI surface artifact differs");
    Require_Text ("tools/src/check_manpage.adb", "backup man page generation check passed");
+   Require_Text (".gitignore", "*.ali");
    Require_Text (".gitignore", "/obj/");
    Require_Text (".gitignore", "/bin/");
    Require_Text (".gitignore", "/alire/");

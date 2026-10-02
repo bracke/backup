@@ -38,8 +38,7 @@ and CRC32 helpers are provided by zlib. Proton Drive metadata hashing/MAC helper
 ssh_lib. Human-facing terminal help and diagnostics use terminal_styles and render
 localized text through i18n; JSON outputs remain unstyled for scripts. Archive transfer operations are enabled for `file://` remotes, HTTP/HTTPS object
 URLs, S3-compatible object storage, and pCloud HTTP/JSON storage; HTTP/HTTPS/S3/pCloud object uploads stream
-archive bytes through HttpClient fixed-length request bodies. SSH/SFTP `--remote-resume` appends the missing suffix to a shorter remote object through `ssh_lib`; pCloud `--remote-resume` can reuse matching provider-side final or temporary objects, while mid-stream pCloud HTTP/JSON uploads still restart if the provider did not store the object. Remote transports require the
-application link options for OpenSSL (`-lssl -lcrypto`).
+archive bytes through HttpClient fixed-length request bodies. SSH/SFTP `--remote-resume` appends the missing suffix to a shorter remote object through `ssh_lib`; pCloud `--remote-resume` can reuse matching provider-side final or temporary objects, while mid-stream pCloud HTTP/JSON uploads still restart if the provider did not store the object. The production application uses the pure-Ada `cryptolib` and `ssllib` implementations and does not link OpenSSL. The test project alone links `-lssl -lcrypto` to run an independent local TLS server fixture.
 For real archive creation, deflated files are prepared once as reusable
 raw-Deflate payloads so manifest/report size metadata and ZIP emission share
 the same compressed bytes. Dry-run and direct metadata helpers may still use

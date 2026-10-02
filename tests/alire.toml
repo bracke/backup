@@ -57,6 +57,15 @@ ssh_lib = "*"
 [[pins]]
 cryptolib = { path = "../../cryptolib" }
 
+# `ssllib` is httpclient's TLS backend, and its own dependencies come with it.
+# Same reason as cryptolib above: Alire honours pins only in the root crate, so
+# every root that builds this graph has to name them.
+[[pins]]
+ssllib = { path = "../../ssllib" }
+
+[[pins]]
+truststores = { path = "../../truststores" }
+
 [[pins]]
 ssh_lib = { path = "../../sshlib" }
 # Pins are root-only in Alire: this root builds backup, which depends on

@@ -10,8 +10,6 @@ with Ada.Streams;
 with Ada.Streams.Stream_IO;
 with Ada.Strings;
 with Ada.Strings.Fixed;
-with Interfaces.C;
-with System;
 
 with Backup.Encryption;
 with Backup.Paths;
@@ -23,6 +21,7 @@ with Backup.Zip;
 
 with CryptoLib.Checksums;
 with CryptoLib.Errors;
+with CryptoLib.Macs;
 with Project_Tools.JSON;
 with Proton_Drive;
 
@@ -61,28 +60,6 @@ package body Backup.Remote is
    subtype Byte is Interfaces.Unsigned_8;
    type Byte_Array is array (Positive range <>) of aliased Byte;
 
-   function EVP_SHA256 return System.Address
-     with Import, Convention => C, External_Name => "EVP_sha256";
-
-   function C_HMAC
-     (EVP_MD  : System.Address;
-      Key     : System.Address;
-      Key_Len : Interfaces.C.int;
-      Data    : System.Address;
-      Data_Len : Interfaces.C.size_t;
-      MD      : System.Address;
-      MD_Len  : access Interfaces.C.unsigned) return System.Address
-     with Import, Convention => C, External_Name => "HMAC";
-
-   function Text_Address (Text : String) return System.Address is
-   begin
-      if Text'Length = 0 then
-         return System.Null_Address;
-      else
-         return Text (Text'First)'Address;
-      end if;
-   end Text_Address;
-
    function To_Bytes (Text : String) return Byte_Array is
       Result : Byte_Array (1 .. Text'Length);
       Offset : Natural := 0;
@@ -94,16 +71,39 @@ package body Backup.Remote is
       return Result;
    end To_Bytes;
 
+   --  CryptoLib rather than OpenSSL's HMAC.
+   --
+   --  This was the last C binding in this crate: two imports of `HMAC` and
+   --  `EVP_sha256`, which meant every consumer of `backup` had to link
+   --  libcrypto for one function. CryptoLib is already a dependency and
+   --  provides the same RFC 2104 construction, so the binding is gone and
+   --  nothing here links a C crypto library.
    function HMAC_SHA256 (Key : Byte_Array; Text : String) return Byte_Array is
-      Result : aliased Byte_Array (1 .. 32) := [others => 0];
-      Length : aliased Interfaces.C.unsigned := 0;
-      Ignored : System.Address;
+      Key_Octets : Ada.Streams.Stream_Element_Array
+        (1 .. Ada.Streams.Stream_Element_Offset (Key'Length));
+      Msg_Octets : Ada.Streams.Stream_Element_Array
+        (1 .. Ada.Streams.Stream_Element_Offset (Text'Length));
+      Result     : Byte_Array (1 .. 32) := [others => 0];
    begin
-      Ignored := C_HMAC
-        (EVP_SHA256, Key (Key'First)'Address, Interfaces.C.int (Key'Length),
-         Text_Address (Text), Interfaces.C.size_t (Text'Length),
-         Result (Result'First)'Address, Length'Access);
-      pragma Unreferenced (Ignored);
+      for Index in Key'Range loop
+         Key_Octets (Ada.Streams.Stream_Element_Offset (Index - Key'First) + 1) :=
+           Ada.Streams.Stream_Element (Key (Index));
+      end loop;
+
+      for Index in Text'Range loop
+         Msg_Octets (Ada.Streams.Stream_Element_Offset (Index - Text'First) + 1) :=
+           Ada.Streams.Stream_Element (Character'Pos (Text (Index)));
+      end loop;
+
+      declare
+         Tag : constant CryptoLib.Macs.HMAC_SHA256_Digest :=
+           CryptoLib.Macs.HMAC_SHA256 (Key_Octets, Msg_Octets);
+      begin
+         for Index in Result'Range loop
+            Result (Index) := Byte (Tag (Tag'First + (Index - Result'First)));
+         end loop;
+      end;
+
       return Result;
    end HMAC_SHA256;
 

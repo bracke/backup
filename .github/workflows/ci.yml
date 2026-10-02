@@ -42,7 +42,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gnat gprbuild fish zsh
-          # httpclient's C bridges include <openssl/...> and backup links -lssl -lcrypto.
+          # The independent local TLS-server test fixture links -lssl -lcrypto.
           sudo apt-get install -y libssl-dev
           command -v pwsh || sudo snap install powershell --classic
           pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion'
@@ -133,9 +133,9 @@ jobs:
       - name: Install OpenSSL (Windows)
         shell: bash
         run: |
-          # httpclient's C bridges include <openssl/...> and backup links -lssl -lcrypto.
-          # Alire's GNAT is mingw-w64, so it needs the mingw OpenSSL from MSYS2 -- headers to
-          # compile the bridges, import libraries to link them. The keyring on the runner goes
+          # The independent local TLS-server test fixture links -lssl -lcrypto.
+          # Alire's GNAT is mingw-w64, so it needs the mingw OpenSSL from MSYS2 -- import
+          # libraries to link the fixture and DLLs to run it. The keyring on the runner goes
           # stale; refresh it, and fall back to an unsigned sync if the signed one will not go.
           pacman() { /c/msys64/usr/bin/pacman "$@"; }
           pacman-key() { /c/msys64/usr/bin/pacman-key "$@"; }

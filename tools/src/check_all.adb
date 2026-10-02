@@ -64,10 +64,11 @@ procedure Check_All is
            Dir     => Root,
            Program => Alr,
            Args    =>
-             [1 => new String'("exec"),
-              2 => new String'("--"),
-              3 => new String'("gnatls"),
-              4 => new String'("--version")],
+             GNAT.OS_Lib.Argument_List'
+               [1 => new String'("exec"),
+                2 => new String'("--"),
+                3 => new String'("gnatls"),
+                4 => new String'("--version")],
            Output  => Output,
            Quiet   => True);
 
@@ -374,8 +375,9 @@ begin
    Require_Text ("alire.toml", "i18n = { path = ""../i18n"" }");
    Require_Text ("alire.toml", "project_tools = { path = ""../project_tools"" }");
 
-   Require_Text ("backup.gpr", "-lssl");
-   Require_Text ("backup.gpr", "-lcrypto");
+   Require_Text ("backup.gpr", "for Default_Switches (""Ada"") use ();");
+   Require_Text ("src/backup-remote.adb", "CryptoLib.Macs.HMAC_SHA256");
+   Require_Text ("README.md", "does not link OpenSSL");
    Require_Text ("backup.gpr", "package Install");
    Require_Text ("backup.gpr", "for Artifacts");
    Require_Text ("backup.gpr", "share");
@@ -440,16 +442,13 @@ begin
    Require_Text (".github/workflows/ci.yml", "tools/bin/check_all");
    Require_Text (".github/workflows/ci.yml", "windows-latest");
    Require_Text (".github/workflows/ci.yml", "macos-latest");
-   Require_Text (".github/workflows/ci.yml", "terminal_styles");
+   Require_Text
+     (".github/workflows/ci.yml",
+      "project_tools/.github/actions/checkout-ada-siblings@main");
+   Require_Text (".github/workflows/ci.yml", "root: backup");
    Require_Text (".github/workflows/ci.yml", "fish zsh");
    Require_Text (".github/workflows/ci.yml", "pwsh");
    Require_Text (".github/workflows/ci.yml", "powershell --classic");
-   Require_Text (".github/workflows/ci.yml", "i18n");
-   Require_Text (".github/workflows/ci.yml", "${{ github.repository_owner }}/zlib");
-   Require_Text (".github/workflows/ci.yml", "${{ github.repository_owner }}/sshlib");
-   Require_Text (".github/workflows/ci.yml", "${{ github.repository_owner }}/cryptolib");
-   Require_Text (".github/workflows/ci.yml", "path: sshlib");
-   Require_Text (".github/workflows/ci.yml", "path: cryptolib");
    Require_Text (".github/workflows/ci.yml", "working-directory: backup/tests");
    Require_Text (".github/workflows/ci.yml", ".\bin\tests.exe");
    Require_Text (".github/workflows/ci.yml",
@@ -464,10 +463,6 @@ begin
    Require_Text ("docs/TESTING.md", "macos-latest");
    Require_Text ("docs/TESTING.md", "BACKUP_S3_COMPAT_REMOTE");
    Require_Text ("docs/TESTING.md", "BACKUP_GOOGLE_DRIVE_COMPAT_REMOTE");
-   Require_Text (".github/workflows/ci.yml", "${{ github.repository_owner }}/project_tools");
-   Require_Text (".github/workflows/ci.yml", "${{ github.repository_owner }}/HttpClient");
-   Require_Text (".github/workflows/ci.yml", "${{ github.repository_owner }}/terminal_styles");
-   Require_Text (".github/workflows/ci.yml", "${{ github.repository_owner }}/i18n");
    Require_Text (".github/workflows/ci.yml", "BACKUP_S3_COMPAT_REMOTE");
    Require_Text (".github/workflows/ci.yml", "BACKUP_S3_COMPAT_ENDPOINT");
    Require_Text (".github/workflows/ci.yml", "BACKUP_S3_COMPAT_ACCESS_KEY");

@@ -30,6 +30,12 @@ project Tests is
       for Switches ("Ada") use ("-Es", "-Wb"); --  Symbolic traceback
    end Binder;
 
+   --  OpenSSL is linked here and nowhere else in this crate.
+   --
+   --  Nothing in `backup` uses it any more: the S3 signing HMAC is CryptoLib
+   --  and httpclient's TLS is `ssllib`, both Ada. What links it here is a test
+   --  fixture that runs a local TLS *server* for the client to talk to, and
+   --  running one built from an independent implementation is the point.
    package Linker is
       for Default_Switches ("Ada") use ("-lssl", "-lcrypto");
    end Linker;

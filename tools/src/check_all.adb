@@ -180,7 +180,7 @@ begin
    Require_Text ("README.md", "JOBS_RETENTION.md");
    Require_Text
      ("README.md",
-      "alr exec -- gnatprove -P backup_spark.gpr --level=4");
+      "alr exec -- gnatprove -P backup_spark.gpr --no-subprojects --level=4");
    Require_Text ("README.md", "terminal_styles");
    Require_Text ("README.md", "i18n");
    Require_Text ("README.md", "share/backup/messages.catalog");
@@ -189,7 +189,7 @@ begin
    Require_Text ("README.md", "share/examples/backup");
    Require_Text
      ("docs/SPARK.md",
-      "alr exec -- gnatprove -P backup_spark.gpr --level=4");
+      "alr exec -- gnatprove -P backup_spark.gpr --no-subprojects --level=4");
    Require_Text ("docs/SPARK.md", "Backup.Path_Syntax");
    Require_Text ("docs/SPARK.md", "Backup.Incremental_Syntax");
    Require_Text ("docs/SPARK.md", "Backup.Jobs_Syntax");
@@ -1031,6 +1031,7 @@ begin
      ("backup GNATprove", Root, Alr,
       [new String'("exec"), new String'("--"), new String'("gnatprove"),
        new String'("-P"), new String'("backup_spark.gpr"),
+       new String'("--no-subprojects"),
        new String'("--level=4")]);
    if Ada.Directories.Exists (Install_Prefix) then
       Project_Tools.Files.Delete_Tree (Install_Prefix);

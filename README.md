@@ -216,7 +216,7 @@ provided as `share/completions/backup.ps1`; Zsh completion is provided as
 ## Release Check
 
 ```sh
-alr exec -- gnatprove -P backup_spark.gpr --level=4
+alr exec -- gnatprove -P backup_spark.gpr --no-subprojects --level=4
 alr exec -- gprbuild -P tools/tools.gpr
 tools/bin/check_all
 ```

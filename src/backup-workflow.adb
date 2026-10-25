@@ -247,7 +247,7 @@ package body Backup.Workflow is
                   Status : Zlib.Status_Code := Zlib.Ok;
                begin
                   Ada.Streams.Stream_IO.Create
-                    (Output, Ada.Streams.Stream_IO.Out_File, Temp_Path);
+                    (Output, Ada.Streams.Stream_IO.Out_File, Temp_Path, Form => "shared=no");
                   Opened := True;
                   Zlib.Deflate_Raw_File_To_Stream
                     (Input_Path      => Backup.Paths.To_String (Item.Source_Path),

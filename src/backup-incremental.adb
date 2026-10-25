@@ -602,7 +602,7 @@ package body Backup.Incremental is
       File : Ada.Text_IO.File_Type;
    begin
       Text := Null_Unbounded_String;
-      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path);
+      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path, Form => "shared=no");
       while not Ada.Text_IO.End_Of_File (File) loop
          Append (Text, Ada.Text_IO.Get_Line (File));
          Append (Text, ASCII.LF);

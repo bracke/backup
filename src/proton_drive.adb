@@ -950,7 +950,7 @@ package body Proton_Drive is
       if Path'Length = 0 or else not Ada.Directories.Exists (Path) then
          return "";
       end if;
-      Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path);
+      Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path, Form => "shared=no");
       Size := Ada.Streams.Stream_IO.Size (File);
       if Size = 0 then
          Ada.Streams.Stream_IO.Close (File);
@@ -993,7 +993,7 @@ package body Proton_Drive is
       if Path'Length = 0 or else not Ada.Directories.Exists (Path) then
          return "";
       end if;
-      Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path);
+      Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path, Form => "shared=no");
       Ada.Streams.Stream_IO.Set_Index (File, Offset + 1);
       Ada.Streams.Stream_IO.Read (File, Buffer, Last);
       Ada.Streams.Stream_IO.Close (File);
@@ -1041,7 +1041,7 @@ package body Proton_Drive is
          Buffer (Ada.Streams.Stream_Element_Offset (Index - Text'First + 1)) :=
            Ada.Streams.Stream_Element (Character'Pos (Text (Index)));
       end loop;
-      Ada.Streams.Stream_IO.Create (File, Ada.Streams.Stream_IO.Out_File, Path);
+      Ada.Streams.Stream_IO.Create (File, Ada.Streams.Stream_IO.Out_File, Path, Form => "shared=no");
       if Text'Length > 0 then
          Ada.Streams.Stream_IO.Write (File, Buffer);
       end if;
@@ -1161,7 +1161,7 @@ package body Proton_Drive is
          return "";
       end if;
 
-      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path);
+      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path, Form => "shared=no");
       while not Ada.Text_IO.End_Of_File (File) loop
          if Length (Text) > 0 then
             Append (Text, ASCII.LF);

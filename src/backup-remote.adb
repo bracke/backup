@@ -129,7 +129,7 @@ package body Backup.Remote is
       Context : GNAT.SHA1.Context := GNAT.SHA1.Initial_Context;
    begin
       Ada.Streams.Stream_IO.Open
-        (File, Ada.Streams.Stream_IO.In_File, Path);
+        (File, Ada.Streams.Stream_IO.In_File, Path, Form => "shared=no");
       while not Ada.Streams.Stream_IO.End_Of_File (File) loop
          Ada.Streams.Stream_IO.Read (File, Buffer, Last);
          if Last >= Buffer'First then
@@ -1475,7 +1475,7 @@ package body Backup.Remote is
          Item.Opened := False;
       end if;
       Ada.Streams.Stream_IO.Open
-        (Item.File, Ada.Streams.Stream_IO.In_File, Path);
+        (Item.File, Ada.Streams.Stream_IO.In_File, Path, Form => "shared=no");
       Item.Opened := True;
    end Open_File_Response_Text;
 
@@ -4170,7 +4170,7 @@ package body Backup.Remote is
          Item.Opened := False;
       end if;
       Ada.Streams.Stream_IO.Open
-        (Item.File, Ada.Streams.Stream_IO.In_File, Path);
+        (Item.File, Ada.Streams.Stream_IO.In_File, Path, Form => "shared=no");
       Ada.Streams.Stream_IO.Set_Index
         (Item.File, Ada.Streams.Stream_IO.Positive_Count (Offset + 1));
       Item.Remaining := Length;
@@ -4340,7 +4340,7 @@ package body Backup.Remote is
    begin
       CryptoLib.Checksums.CRC32_Reset (State);
       Ada.Streams.Stream_IO.Open
-        (File, Ada.Streams.Stream_IO.In_File, Path);
+        (File, Ada.Streams.Stream_IO.In_File, Path, Form => "shared=no");
       Ada.Streams.Stream_IO.Set_Index
         (File, Ada.Streams.Stream_IO.Positive_Count (Offset + 1));
       while Remaining > 0 loop
@@ -6591,7 +6591,7 @@ package body Backup.Remote is
          return;
       end if;
 
-      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path);
+      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path, Form => "shared=no");
       while not Ada.Text_IO.End_Of_File (File) loop
          declare
             Raw : constant String := Ada.Text_IO.Get_Line (File);
@@ -6706,7 +6706,7 @@ package body Backup.Remote is
       if Path'Length = 0 or else not Ada.Directories.Exists (Path) then
          return "";
       end if;
-      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path);
+      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path, Form => "shared=no");
       while not Ada.Text_IO.End_Of_File (File) loop
          if Length (Text) > 0 then
             Append (Text, ASCII.LF);
@@ -6740,7 +6740,7 @@ package body Backup.Remote is
       if Ada.Directories.Exists (Temp_Path) then
          Ada.Directories.Delete_File (Temp_Path);
       end if;
-      Ada.Text_IO.Create (File, Ada.Text_IO.Out_File, Temp_Path);
+      Ada.Text_IO.Create (File, Ada.Text_IO.Out_File, Temp_Path, Form => "shared=no");
       Ada.Text_IO.Put_Line (File, Text);
       Ada.Text_IO.Close (File);
       declare
@@ -7049,7 +7049,7 @@ package body Backup.Remote is
       if not Success or else Code /= 0 or else not Ada.Directories.Exists (Output) then
          return;
       end if;
-      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Output);
+      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Output, Form => "shared=no");
       while not Ada.Text_IO.End_Of_File (File) loop
          Append (Text, Ada.Text_IO.Get_Line (File));
       end loop;

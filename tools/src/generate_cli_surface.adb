@@ -48,7 +48,7 @@ procedure Generate_CLI_Surface is
    procedure Load is
       F : Ada.Text_IO.File_Type;
    begin
-      Ada.Text_IO.Open (F, Ada.Text_IO.In_File, Model);
+      Ada.Text_IO.Open (F, Ada.Text_IO.In_File, Model, Form => "shared=no");
       while not Ada.Text_IO.End_Of_File (F) loop
          declare
             L : constant String := Ada.Text_IO.Get_Line (F);

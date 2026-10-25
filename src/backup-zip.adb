@@ -191,7 +191,7 @@ package body Backup.Zip is
          return 0;
       end if;
 
-      Open (Input, In_File, Backup.Paths.To_String (Path));
+      Open (Input, In_File, Backup.Paths.To_String (Path), Form => "shared=no");
       Opened := True;
       while not End_Of_File (Input) loop
          Read (Input, Buffer, Last);
@@ -311,7 +311,7 @@ package body Backup.Zip is
       end if;
 
       CryptoLib.Checksums.CRC32_Reset (Crc_State);
-      Open (Input, In_File, Backup.Paths.To_String (Path));
+      Open (Input, In_File, Backup.Paths.To_String (Path), Form => "shared=no");
       Opened := True;
       while not End_Of_File (Input) loop
          Read (Input, Buffer, Last);
@@ -460,7 +460,7 @@ package body Backup.Zip is
       Opened  : Boolean := False;
       Writing : Boolean := False;
    begin
-      Open (Input, In_File, Backup.Paths.To_String (Path));
+      Open (Input, In_File, Backup.Paths.To_String (Path), Form => "shared=no");
       Opened := True;
       while not End_Of_File (Input) loop
          Read (Input, Buffer, Last);
@@ -991,7 +991,7 @@ package body Backup.Zip is
          end;
       end loop;
 
-      Create (Output, Out_File, Output_Path);
+      Create (Output, Out_File, Output_Path, Form => "shared=no");
       Output_Open := True;
 
       for Item of Entries loop

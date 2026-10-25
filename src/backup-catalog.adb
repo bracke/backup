@@ -685,7 +685,7 @@ package body Backup.Catalog is
          return Catalog_Ok;
       end if;
 
-      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Catalog_Path);
+      Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Catalog_Path, Form => "shared=no");
       while not Ada.Text_IO.End_Of_File (File) loop
          Ada.Text_IO.Get_Line (File, Buffer, Last);
          Line_No := Line_No + 1;
@@ -825,7 +825,7 @@ package body Backup.Catalog is
       Archive_Sorting.Sort (Copy.Archives);
       Entry_Sorting.Sort (Copy.Entries);
 
-      Ada.Text_IO.Create (File, Ada.Text_IO.Out_File, Temp_Path);
+      Ada.Text_IO.Create (File, Ada.Text_IO.Out_File, Temp_Path, Form => "shared=no");
       Ada.Text_IO.Put_Line (File, Magic);
       for Item of Copy.Archives loop
          Put_Archive_Line (File, Item);

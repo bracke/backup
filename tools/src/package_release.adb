@@ -46,7 +46,7 @@ procedure Package_Release is
          end loop;
       end Update;
    begin
-      SIO.Open (File, SIO.In_File, Path);
+      SIO.Open (File, SIO.In_File, Path, Form => "shared=no");
       while not SIO.End_Of_File (File) loop
          SIO.Read (File, Buf, Last);
          for I in Buf'First .. Last loop
@@ -130,7 +130,7 @@ begin
    declare
       Manifest_File : Ada.Text_IO.File_Type;
    begin
-      Ada.Text_IO.Create (Manifest_File, Ada.Text_IO.Out_File, Manifest);
+      Ada.Text_IO.Create (Manifest_File, Ada.Text_IO.Out_File, Manifest, Form => "shared=no");
       for Path of Files loop
          Ada.Text_IO.Put_Line (Manifest_File, Path);
       end loop;

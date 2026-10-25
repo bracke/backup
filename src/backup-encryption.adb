@@ -111,7 +111,7 @@ package body Backup.Encryption is
          when Password_File =>
             begin
                Ada.Text_IO.Open
-                 (Text_File, Ada.Text_IO.In_File, To_String (Source.Value));
+                 (Text_File, Ada.Text_IO.In_File, To_String (Source.Value), Form => "shared=no");
                if Ada.Text_IO.End_Of_File (Text_File) then
                   Ada.Text_IO.Close (Text_File);
                   Diagnostic := To_Unbounded_String
@@ -163,7 +163,7 @@ package body Backup.Encryption is
       File : File_Type;
       Last : Stream_Element_Offset;
    begin
-      Open (File, In_File, Path);
+      Open (File, In_File, Path, Form => "shared=no");
       if Data'Length > 0 then
          Read (File, Data, Last);
          if Last /= Data'Last then
@@ -189,7 +189,7 @@ package body Backup.Encryption is
    is
       File : File_Type;
    begin
-      Open (File, In_File, Path);
+      Open (File, In_File, Path, Form => "shared=no");
       Size_Out := Stream_Element_Offset (Size (File));
       Close (File);
       return True;
@@ -210,7 +210,7 @@ package body Backup.Encryption is
    is
       File : File_Type;
    begin
-      Create (File, Out_File, Path);
+      Create (File, Out_File, Path, Form => "shared=no");
       if Data'Length > 0 then
          Write (File, Data);
       end if;

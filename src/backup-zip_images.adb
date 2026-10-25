@@ -52,7 +52,7 @@ package body Backup.Zip_Images is
       Size_Value : Stream_Element_Offset := 0;
    begin
       Ok := False;
-      Open (File, In_File, Path);
+      Open (File, In_File, Path, Form => "shared=no");
       Size_Value := Stream_Element_Offset (Size (File));
       Close (File);
       Ok := True;
@@ -82,7 +82,7 @@ package body Backup.Zip_Images is
       File_Size : Stream_Element_Offset;
    begin
       Ok := False;
-      Open (File, In_File, Path);
+      Open (File, In_File, Path, Form => "shared=no");
       File_Size := Stream_Element_Offset (Size (File));
       if File_Size = 0 then
          Close (File);

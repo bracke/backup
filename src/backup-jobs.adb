@@ -1148,7 +1148,7 @@ package body Backup.Jobs is
       Diagnostic := Null_Unbounded_String;
 
       begin
-         Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path);
+         Ada.Text_IO.Open (File, Ada.Text_IO.In_File, Path, Form => "shared=no");
       exception
          when others =>
             Diagnostic := To_Unbounded_String
@@ -1243,7 +1243,7 @@ package body Backup.Jobs is
    begin
       Diagnostic := Null_Unbounded_String;
       begin
-         Ada.Text_IO.Create (File, Ada.Text_IO.Out_File, Path);
+         Ada.Text_IO.Create (File, Ada.Text_IO.Out_File, Path, Form => "shared=no");
          Ada.Text_IO.Put_Line (File, "format=backup-job-v1");
          Ada.Text_IO.Put_Line (File, "name=default");
          Ada.Text_IO.Put_Line (File, "source=./data");
@@ -1931,7 +1931,7 @@ package body Backup.Jobs is
       declare
          Marker : Ada.Text_IO.File_Type;
       begin
-         Ada.Text_IO.Create (Marker, Ada.Text_IO.Out_File, Marker_Path);
+         Ada.Text_IO.Create (Marker, Ada.Text_IO.Out_File, Marker_Path, Form => "shared=no");
          Ada.Text_IO.Put_Line (Marker, "running");
          Ada.Text_IO.Close (Marker);
       exception

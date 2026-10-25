@@ -89,7 +89,7 @@ package body Backup_Tool_Support is
       Left  : Natural := Size;
    begin
       Ensure_Parent (Path);
-      SIO.Create (File, SIO.Out_File, Path);
+      SIO.Create (File, SIO.Out_File, Path, Form => "shared=no");
       while Left > 0 loop
          declare
             Count : constant Natural := Natural'Min (Left, Chunk'Length);

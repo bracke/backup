@@ -1330,7 +1330,7 @@ package body Backup.Restore is
                            Cleanup_Temporary;
                            return Restore_Read_Error;
                         end if;
-                        Create (Output_File, Out_File, Dest);
+                        Create (Output_File, Out_File, Dest, Form => "shared=no");
                         declare
                            Local     : constant Stream_Element_Offset :=
                              Stream_Element_Offset (Item.Local_Offset);

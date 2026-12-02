@@ -1028,12 +1028,24 @@ begin
    if Ada.Directories.Exists (Root & "/obj/spark") then
       Project_Tools.Files.Delete_Tree (Root & "/obj/spark");
    end if;
+   --  GNATprove speed. -j0 uses every core (gnatprove defaults to one).
+   --  Z3 goes first: it settles the nonlinear-arithmetic checks CVC5 can
+   --  spend thousands of steps on, and CVC5 still follows for the rest;
+   --  Alt-Ergo stays last, where its fast failures cost nothing.
+   --  --memcached-server=file:<dir> (no server involved) keeps every proved
+   --  result in obj/gnatprove-cache and reuses it on later runs, so after an
+   --  edit only the touched checks are proved again; CI saves and restores
+   --  that folder between runs. It sits outside obj/spark, which is wiped
+   --  above. The path must be absolute and must exist.
+   Ada.Directories.Create_Path (Root & "/obj/gnatprove-cache");
    Run
      ("backup GNATprove", Root, Alr,
       [new String'("exec"), new String'("--"), new String'("gnatprove"),
        new String'("-P"), new String'("backup_spark.gpr"),
        new String'("--no-subprojects"),
-       new String'("--level=4")]);
+       new String'("--level=4"),
+       new String'("-j0"), new String'("--prover=z3,cvc5,altergo"),
+       new String'("--memcached-server=file:" & Root & "/obj/gnatprove-cache")]);
    if Ada.Directories.Exists (Install_Prefix) then
       Project_Tools.Files.Delete_Tree (Install_Prefix);
    end if;

@@ -7,10 +7,14 @@ with Ada.Text_IO;
 with GNAT.OS_Lib;
 
 with Project_Tools.Files;
+with Project_Tools.Lanes;
 with Project_Tools.Processes;
 with Project_Tools.Release_Checks;
 with Project_Tools.Tree_Checks;
 
+--  Usage: tools/bin/check_all [--fresh] [--only WORD ...], from the root. --only runs just the steps whose
+--  label contains one of the words. The proof and test steps are skipped while their inputs are
+--  those they last passed with (obj/gate-stamps); --fresh runs them anyway.
 procedure Check_All is
 
    Root : constant String := Ada.Directories.Full_Name (".");
@@ -28,6 +32,48 @@ procedure Check_All is
       Args    : GNAT.OS_Lib.Argument_List;
       Quiet   : Boolean := False)
       renames Project_Tools.Release_Checks.Run;
+
+   --  Where a step records the fingerprint of the inputs it last passed with.
+   Stamps : constant String := Root & "/obj/gate-stamps/";
+
+   --  The inputs of the slow steps: the crate's code, its tests and the crates it builds on.
+   function Inputs_Print return String is
+     (Project_Tools.Lanes.Fingerprint
+        ([Ada.Strings.Unbounded.To_Unbounded_String (Root & "/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/backup.gpr"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/alire.toml"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/tests/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/tests/alire.toml"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../hostkit/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../zlib/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../sshlib/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../cryptolib/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../ssllib/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../truststores/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../httpclient/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../terminal_styles/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../i18n/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../messages/src")]));
+
+   --  Runs a step unless --only leaves it out, or, with a Stamp, while its inputs are those it last passed
+   --  with (--fresh runs it anyway). A failing step raises, as Run does.
+   procedure Step
+     (Label   : String;
+      Dir     : String;
+      Program : String;
+      Args    : GNAT.OS_Lib.Argument_List;
+      Stamp   : String := "")
+   is
+      Print : constant String := (if Stamp = "" then "" else Inputs_Print);
+      File  : constant String := (if Stamp = "" then "" else Stamps & Stamp);
+   begin
+      if not Project_Tools.Lanes.Selected (Label) or else Project_Tools.Lanes.Unchanged (Label, File, Print) then
+         return;
+      end if;
+      Project_Tools.Lanes.Remember (File, Print, Passed => False);
+      Run (Label, Dir, Program, Args);
+      Project_Tools.Lanes.Remember (File, Print, Passed => True);
+   end Step;
 
    procedure Require_File (Relative_Path : String) is
    begin
@@ -1019,12 +1065,12 @@ begin
    Require_Text (".gitignore", "/tests/tmp*/");
    Require_Text (".gitignore", "/bin/gnatprove/");
 
-   Run
+   Step
      ("windows platform source check", Root, Env,
       [new String'("BACKUP_TARGET_OS=windows"), new String'(Alr),
        new String'("exec"), new String'("--"), new String'("gprbuild"),
        new String'("-f"), new String'("-P"), new String'("backup.gpr")]);
-   Run ("alr build", Root, Alr, [new String'("build")]);
+   Step ("alr build", Root, Alr, [new String'("build")]);
    if Ada.Directories.Exists (Root & "/obj/spark") then
       Project_Tools.Files.Delete_Tree (Root & "/obj/spark");
    end if;
@@ -1038,19 +1084,19 @@ begin
    --  that folder between runs. It sits outside obj/spark, which is wiped
    --  above. The path must be absolute and must exist.
    Ada.Directories.Create_Path (Root & "/obj/gnatprove-cache");
-   Run
+   Step
      ("backup GNATprove", Root, Alr,
       [new String'("exec"), new String'("--"), new String'("gnatprove"),
        new String'("-P"), new String'("backup_spark.gpr"),
        new String'("--no-subprojects"),
        new String'("--level=4"),
        new String'("-j0"), new String'("--prover=z3,cvc5,altergo"),
-       new String'("--memcached-server=file:" & Root & "/obj/gnatprove-cache")]);
+       new String'("--memcached-server=file:" & Root & "/obj/gnatprove-cache")], Stamp => "gnatprove");
    if Ada.Directories.Exists (Install_Prefix) then
       Project_Tools.Files.Delete_Tree (Install_Prefix);
    end if;
 
-   Run
+   Step
      ("install smoke", Root, Alr,
       [new String'("exec"), new String'("--"), new String'("gprinstall"),
        new String'("-p"), new String'("-P"), new String'("backup.gpr"),
@@ -1074,19 +1120,19 @@ begin
    Require_Absolute_File (Install_Prefix & "/share/completions/backup.ps1");
    Require_Absolute_File (Install_Prefix & "/share/completions/_backup");
    Require_Absolute_File (Install_Prefix & "/share/examples/backup/example.conf");
-   Run
+   Step
      ("installed backup version smoke", Root,
       Install_Prefix & "/bin/backup", [new String'("--version")]);
 
    if Ada.Directories.Exists (Package_Prefix) then
       Project_Tools.Files.Delete_Tree (Package_Prefix);
    end if;
-   Run
+   Step
      ("tools build", Root, Alr,
       [new String'("exec"), new String'("--"), new String'("gprbuild"),
        new String'("-P"), new String'("tools/tools.gpr")]);
 
-   Run
+   Step
      ("release package smoke", Root, "tools/bin/package_release",
       [new String'(Package_Prefix)]);
    Require_Absolute_File
@@ -1095,41 +1141,49 @@ begin
      (Package_Prefix & "/backup-release-smoke.tar.gz.cksum");
    Require_Absolute_File (Package_Prefix & "/MANIFEST.txt");
 
-   Run
+   Step
      ("CLI surface generation check", Root, "tools/bin/check_cli_surface",
       [new String'("tools/cli_surface.conf")]);
 
-   Run
+   Step
      ("man page generation check", Root, "tools/bin/check_manpage",
       [new String'("share/man/man1/backup.1")]);
 
-   Run
+   Step
      ("bash completion smoke", Root, "tools/bin/check_bash_completion", []);
-   Run
+   Step
      ("fish completion smoke", Root, "tools/bin/check_fish_completion", []);
-   Run
+   Step
      ("zsh completion smoke", Root, "tools/bin/check_zsh_completion", []);
-   Run
+   Step
      ("powershell completion smoke", Root, "tools/bin/check_powershell_completion", []);
 
-   Run ("tests build", Root & "/tests", Alr, [new String'("build")]);
-   Run ("active tests", Root & "/tests", "./bin/tests", []);
-   Run
+   Step ("tests build", Root & "/tests", Alr, [new String'("build")]);
+   Step ("active tests", Root & "/tests", "./bin/tests", [], Stamp => "tests");
+   Step
      ("HTTP remote live tests", Root & "/tests",
       "./bin/backup_http_remote_live_tests", []);
-   Run
+   Step
      ("S3 compatibility gate", Root, "tools/bin/check_s3_compatibility", []);
-   Run
+   Step
      ("Google Drive compatibility gate", Root, "tools/bin/check_google_drive_compatibility", []);
-   Run
+   Step
      ("pCloud compatibility gate", Root, "tools/bin/check_pcloud_compatibility", []);
-   Run
+   Step
      ("Proton Drive compatibility gate", Root, "tools/bin/check_proton_drive_compatibility", []);
    Project_Tools.Tree_Checks.Require_No_Nonempty_Stderr (Root & "/obj");
    Project_Tools.Tree_Checks.Require_No_Nonempty_Stderr (Root & "/tests/obj");
    Project_Tools.Tree_Checks.Require_No_Nonempty_Stderr (Root & "/tools/obj");
 
-   Ada.Text_IO.Put_Line ("backup release checklist passed");
+   if Project_Tools.Lanes.Filtered then
+
+      Ada.Text_IO.Put_Line ("backup release checklist: the steps named by --only passed");
+
+   else
+
+      Ada.Text_IO.Put_Line ("backup release checklist passed");
+
+   end if;
 exception
    when Program_Error =>
       Ada.Text_IO.Put_Line ("backup release checklist failed");

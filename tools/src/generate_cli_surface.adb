@@ -221,7 +221,6 @@ procedure Generate_CLI_Surface is
    end Generate_Ada;
 begin
    Load;
-   Copy ("share/completions/backup.bash");
    Copy ("share/completions/backup.fish");
    Copy ("share/completions/backup.ps1");
    Copy ("share/completions/_backup");

@@ -115,11 +115,9 @@ procedure Generate_Manpage is
       ".B --verify-catalog" & ASCII.LF &
       "See README.md for details." & ASCII.LF &
       ".SH SHELL COMPLETION" & ASCII.LF &
-      "Bash completion is provided by share/completions/backup.bash. Fish completion is provided by share/completio"
-      & "ns/backup.fish. PowerShell completion is provided by share/completions/backup.ps1. Zsh completion is provide"
-      & "d by share/completions/_backup. Install each file into the matching shell completion directory, or source it"
-      & " where that shell supports sourcing, to enable option, enum-value, environment-variable, and file-path compl"
-      & "etion.";
+      "For Bash, run complete -o default -C backup_complete backup with both programs on PATH. "
+      & "For Fish, PowerShell and Zsh use share/completions/backup.fish, share/completions/backup.ps1 "
+      & "and share/completions/_backup respectively.";
 begin
    Backup_Tool_Support.Write_Text (Out_Path, Content);
 end Generate_Manpage;

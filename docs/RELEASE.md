@@ -26,7 +26,7 @@ The checker requires:
 - the installed `backup --version` executable runs from the temporary install prefix
 - installed project/source artifacts exist under `bin`, `include/backup`, and `share/gpr`
 - installed user support files exist under `share/backup`, `share/man`, `share/completions`, and `share/examples/backup`
-- Bash completion smoke sources `share/completions/backup.bash` and verifies option/value completion
+- Bash completion smoke runs the installed `bin/backup_complete` and checks option, inline and separate values
 - Fish, Zsh, and PowerShell completion smoke scripts, the S3, Google Drive, and pCloud compatibility gates require real providers in CI unless their explicit `*_ALLOW_FIXTURE=1` escape hatches are set; Linux CI installs Fish, Zsh, and PowerShell before running the release checker, passes `BACKUP_S3_COMPAT_REMOTE`, `BACKUP_S3_COMPAT_ENDPOINT`, `BACKUP_S3_COMPAT_ACCESS_KEY`, `BACKUP_S3_COMPAT_SECRET_KEY`, `BACKUP_GOOGLE_DRIVE_COMPAT_REMOTE`, `BACKUP_GOOGLE_DRIVE_COMPAT_TOKEN`, `BACKUP_PCLOUD_COMPAT_REMOTE`, and `BACKUP_PCLOUD_COMPAT_TOKEN` from repository secrets, and the completion scripts fail instead of skipping when `CI=true` or `BACKUP_COMPLETION_STRICT=1`
 - release package smoke creates a staged tarball and checksum under `/tmp`
 - `alr exec -- gnatprove -P backup_spark.gpr --no-subprojects --level=4` succeeds

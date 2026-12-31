@@ -110,10 +110,7 @@ begin
    --  stages them, so a deployed backup ships them at Exe/../share/i18n.
    Backup_Tool_Support.Require_File (Stage & "/share/i18n/formats.i18ndata");
    Backup_Tool_Support.Require_File (Stage & "/share/man/man1/backup.1");
-   Backup_Tool_Support.Require_Contains
-        (Stage & "/share/completions/backup.bash",
-         "complete -F _backup_complete backup",
-         "bash completion missing install content");
+   Backup_Tool_Support.Require_File (Stage & "/bin/backup_complete");
    Backup_Tool_Support.Require_Contains
         (Stage & "/share/completions/backup.fish",
          "complete -c backup",

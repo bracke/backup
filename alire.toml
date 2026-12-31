@@ -10,7 +10,7 @@ licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
 website = "https://github.com/bracke/backup"
 tags = ["backup"]
 
-executables = ["backup"]
+executables = ["backup", "backup_complete"]
 
 [[depends-on]]
 gnat_native = "=15.2.1"
@@ -78,7 +78,13 @@ command = ["tools/i18n_bundle/bin/bundle_i18n_data"]
 
 [[actions]]
 type = "test"
-command = ["sh", "-c", "cd tests && alr build && ./bin/tests"]
+directory = "tests"
+command = ["alr", "build"]
+
+[[actions]]
+type = "test"
+directory = "tests"
+command = ["./bin/tests"]
 
 # Build dependencies in the development profile (-Og) too, not the default release (-O3).
 # -O3 does not fix a latent bug, it hides one, and it is a lot of optimisation for code we

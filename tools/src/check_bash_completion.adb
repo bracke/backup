@@ -1,22 +1,33 @@
+with Ada.Command_Line;
+with Ada.Strings.Unbounded;
 with Ada.Text_IO;
-
 with Backup_Tool_Support;
+with Project_Tools.Processes;
 
 procedure Check_Bash_Completion is
+   package P renames Project_Tools.Processes;
+   Program : constant String :=
+     (if Ada.Command_Line.Argument_Count = 0 then "bin/backup_complete" else Ada.Command_Line.Argument (1));
+
+   procedure Check (Word, Previous, Expected : String) is
+      Result : constant P.Captured_Process := P.Capture
+        ("completion", ".", Program, [P.Argument ("backup"), P.Argument (Word), P.Argument (Previous)]);
+      Output : constant String := Ada.Strings.Unbounded.To_String (Result.Output);
+   begin
+      if Result.Status /= 0 or else
+        (Output /= Expected and then Output /= Expected & ASCII.LF and then Output /= Expected & ASCII.CR & ASCII.LF)
+      then
+         Backup_Tool_Support.Fail ("unexpected completion for " & Previous & " " & Word & " -> " & Output);
+      end if;
+   end Check;
 begin
-   Backup_Tool_Support.Require_File ("share/completions/backup.bash");
-   Backup_Tool_Support.Require_Contains
-        ("share/completions/backup.bash",
-         "complete -F _backup_complete backup",
-         "completion check failed");
-   Backup_Tool_Support.Require_Contains ("share/completions/backup.bash", "--compression=", "completion check failed");
-   Backup_Tool_Support.Require_Contains ("share/completions/backup.bash", "aes256-gcm", "completion check failed");
-   Backup_Tool_Support.Require_Contains
-        ("share/completions/backup.bash",
-         "compgen -A variable",
-         "completion check failed");
-   Ada.Text_IO.Put_Line ("backup completion check passed: share/completions/backup.bash");
-exception
-   when Program_Error =>
-      null;
+   Backup_Tool_Support.Require_File (Program);
+   Check ("--comp", "backup", "--compression");
+   Check ("--compression=z", "backup", "--compression=zstd");
+   Check ("st", "--symlinks", "store-link");
+   Check ("a", "--cipher", "aes256-gcm");
+   Check ("t", "--retention-policy", "tiered:");
+   Check ("--comp", "--output-dir", "");
+   Check ("--invalid", "backup", "");
+   Ada.Text_IO.Put_Line ("backup completion check passed");
 end Check_Bash_Completion;

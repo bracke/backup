@@ -168,7 +168,7 @@ begin
    Require_File (".github/workflows/ci.yml");
    Require_File ("share/examples/backup/example.conf");
    Require_File ("share/completions/_backup");
-   Require_File ("share/completions/backup.bash");
+   Require_File ("src/backup_complete.adb");
    Require_File ("share/completions/backup.fish");
    Require_File ("share/completions/backup.ps1");
    Require_File ("share/man/man1/backup.1");
@@ -358,7 +358,7 @@ begin
    Require_Text ("backup.gpr", "BACKUP_TARGET_OS");
    Require_Text ("backup.gpr", "src/windows/");
    Require_Text ("backup.gpr", "src/unix/");
-   Require_Text ("backup.gpr", "for Main use (""backup-main.adb"")");
+   Require_Text ("backup.gpr", "for Main use (""backup-main.adb"", ""backup_complete.adb"")");
    Require_Text ("backup.gpr", "for Executable (""backup-main.adb"") use ""backup""");
    Require_Text ("src/backup-remote.adb", "SSH_Lib.File_Transfer.Resume_Upload_File");
    Require_Text ("REMOTE_TRANSPORT.md", "ssh_lib` byte-offset resume");
@@ -439,7 +439,9 @@ begin
    Require_Text ("tests/alire.toml", "i18n = { path = ""../../i18n"" }");
    Require_Text ("tests/alire.toml", "zlib = { path = ""../../zlib"" }");
    Require_Text ("alire.toml", "type = ""test""");
-   Require_Text ("alire.toml", "cd tests && alr build && ./bin/tests");
+   Require_Text ("alire.toml", "directory = ""tests""");
+   Require_Text ("alire.toml", "command = [""alr"", ""build""]");
+   Require_Text ("alire.toml", "command = [""./bin/tests""]");
    Require_Text ("tests/alire.toml", "backup = { path = "".."" }");
    Require_Text ("tests/alire.toml", "aunit = ");
    Require_Text ("tests/alire.toml", "project_tools = ");
@@ -606,7 +608,7 @@ begin
    Require_Text ("tools/src/check_all.adb", "Project_Tools.Release_Checks");
    Require_Text ("tools/src/check_all.adb", "Project_Tools.Tree_Checks.Require_No_Nonempty_Stderr");
    Require_Text ("share/man/man1/backup.1", "Ada command-line backup utility");
-   Require_Text ("share/completions/backup.bash", "complete -F _backup_complete backup");
+   Require_Text ("src/backup_complete.adb", "procedure Backup_Complete");
    Require_Text ("share/completions/_backup", "#compdef backup");
    Require_Text ("share/examples/backup/example.conf", "schedule=external");
    Require_Text ("share/backup/messages.catalog", "en.help.title");
@@ -642,17 +644,17 @@ begin
    Require_Text ("README.md", "tools/bin/package_release");
    Require_Text ("docs/RELEASE.md", "release package smoke");
    Require_Text ("share/man/man1/backup.1", "--remote-config");
-   Require_Text ("share/completions/backup.bash", "--remote-config");
-   Require_Text ("share/completions/backup.bash", "--incremental-from-manifest");
-   Require_Text ("share/completions/backup.bash", "auto store deflate bzip2 lzma zstd");
-   Require_Text ("share/completions/backup.bash", "compgen -A variable");
+   Require_Text ("src/backup_complete.adb", "--remote-config");
+   Require_Text ("src/backup_complete.adb", "--incremental-from-manifest");
+   Require_Text ("src/backup_complete.adb", "auto store deflate bzip2 lzma zstd");
+   Require_Text ("src/backup_complete.adb", "Ada.Environment_Variables.Iterate");
    Require_Text ("share/completions/backup.fish", "complete -c backup");
-   Require_Text ("share/completions/backup.fish", "auto store deflate bzip2 lzma zstd");
-   Require_Text ("share/completions/backup.fish", "incremental-from-manifest");
+   Require_Text ("share/completions/backup.fish", "backup_complete --fish");
+   Require_Text ("src/backup_complete.adb", "incremental-from-manifest");
    Require_Text ("share/completions/backup.ps1", "Register-ArgumentCompleter -Native -CommandName backup");
-   Require_Text ("share/completions/backup.ps1", "deflate");
-   Require_Text ("share/completions/backup.ps1", "bzip2");
-   Require_Text ("share/completions/backup.ps1", "--incremental-from-manifest");
+   Require_Text ("share/completions/backup.ps1", "backup_complete --powershell");
+   Require_Text ("src/backup_complete.adb", "bzip2");
+   Require_Text ("src/backup_complete.adb", "--incremental-from-manifest");
    Require_Text ("tools/src/check_bash_completion.adb", "backup completion check passed");
    Require_Text ("tools/src/check_s3_compatibility.adb", "backup S3 compatibility gate passed");
    Require_Text ("tools/src/check_s3_compatibility.adb", "BACKUP_S3_COMPAT_REMOTE");
@@ -1029,10 +1031,10 @@ begin
    Require_Text ("share/man/man1/backup.1", "ADVANCED OPTIONS");
    Require_Text ("share/man/man1/backup.1", "--incremental-from ARCHIVE");
    Require_Text ("share/man/man1/backup.1", "Supported query fields include");
-   Require_Text ("share/completions/_backup", "--remote-config");
-   Require_Text ("share/completions/_backup", "--incremental-from-manifest");
-   Require_Text ("share/completions/_backup", "aes256-gcm");
-   Require_Text ("share/completions/_backup", "store-link");
+   Require_Text ("share/completions/_backup", "backup_complete --zsh");
+   Require_Text ("src/backup_complete.adb", "--incremental-from-manifest");
+   Require_Text ("src/backup_complete.adb", "aes256-gcm");
+   Require_Text ("src/backup_complete.adb", "store-link");
    Require_Text ("tools/src/check_fish_completion.adb", "backup fish completion smoke");
    Require_Text ("tools/src/check_fish_completion.adb", "backup completion check passed");
    Require_Text ("tools/src/check_zsh_completion.adb", "backup zsh completion smoke");
@@ -1115,7 +1117,7 @@ begin
    Require_Absolute_Directory (Install_Prefix & "/share/completions");
    Require_Absolute_Directory (Install_Prefix & "/share/examples/backup");
    Require_Absolute_File (Install_Prefix & "/share/man/man1/backup.1");
-   Require_Absolute_File (Install_Prefix & "/share/completions/backup.bash");
+   Require_Absolute_File (Install_Prefix & "/bin/backup_complete");
    Require_Absolute_File (Install_Prefix & "/share/completions/backup.fish");
    Require_Absolute_File (Install_Prefix & "/share/completions/backup.ps1");
    Require_Absolute_File (Install_Prefix & "/share/completions/_backup");
@@ -1150,7 +1152,8 @@ begin
       [new String'("share/man/man1/backup.1")]);
 
    Step
-     ("bash completion smoke", Root, "tools/bin/check_bash_completion", []);
+     ("bash completion smoke", Root, "tools/bin/check_bash_completion",
+      [new String'(Install_Prefix & "/bin/backup_complete")]);
    Step
      ("fish completion smoke", Root, "tools/bin/check_fish_completion", []);
    Step

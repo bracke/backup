@@ -25,7 +25,6 @@ begin
    Check ("src/backup-cli_surface.ads");
    Check ("src/backup-cli_surface.adb");
    Check ("docs/CLI_SURFACE.md");
-   Check ("share/completions/backup.bash");
    Check ("share/completions/backup.fish");
    Check ("share/completions/backup.ps1");
    Check ("share/completions/_backup");

@@ -1,0 +1,167 @@
+with Ada.Command_Line;
+with Ada.Environment_Variables;
+with Ada.Strings.Fixed;
+with Ada.Strings.Unbounded;
+with Ada.Text_IO;
+
+procedure Backup_Complete is
+   package CLI renames Ada.Command_Line;
+   use Ada.Strings.Unbounded;
+   use Ada.Text_IO;
+   type Value_Kind is (Flag, File_Name, Choice, Variable_Name);
+   Fish : constant Boolean := CLI.Argument_Count = 1 and then CLI.Argument (1) = "--fish";
+   Zsh : constant Boolean := CLI.Argument_Count = 1 and then CLI.Argument (1) = "--zsh";
+   PowerShell : constant Boolean := CLI.Argument_Count = 3 and then CLI.Argument (1) = "--powershell";
+
+   function Arg (N : Positive) return String is
+   begin
+      if CLI.Argument_Count /= 3 then
+         return "";
+      end if;
+      declare
+         Text : constant String := CLI.Argument (N);
+      begin
+         --  A leading @ keeps empty arguments intact on older PowerShell.
+         if PowerShell and then Text'Length > 0 and then Text (1) = '@' then
+            return "" & Text (2 .. Text'Last);
+         end if;
+         return Text;
+      end;
+   end Arg;
+
+   Word : constant String (1 .. Arg (2)'Length) := Arg (2);
+   Split : constant Natural := Ada.Strings.Fixed.Index (Word, "=");
+   Inline : constant Boolean := Split > 2 and then Word (1 .. 2) = "--";
+   Key : constant String := (if Inline then Word (1 .. Split - 1) else Arg (3));
+   Lead : constant String := (if Inline then Word (1 .. Split) else "");
+   Prefix : constant String := Word (Lead'Length + 1 .. Word'Last);
+   Has_Value : Boolean := False;
+   Candidates : Unbounded_String;
+
+   function Matches (Name : String) return Boolean is
+     (Name'Length >= Prefix'Length and then Name (Name'First .. Name'First + Prefix'Length - 1) = Prefix);
+
+   procedure Variable (Name, Value : String) is
+      pragma Unreferenced (Value);
+   begin
+      if Matches (Name) and then (for all C of Name => C in 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_') then
+         Put_Line (Lead & Name);
+      end if;
+   end Variable;
+
+   procedure Option (Name : String; Kind : Value_Kind := Flag; Label, Values : String := "") is
+      First : Positive := Values'First;
+      Escaped : Unbounded_String;
+   begin
+      if Fish then
+         Put_Line (Name (Name'First + 2 .. Name'Last) & "|" & Kind'Image & "|" & Label & "|" & Values);
+      elsif Zsh then
+         case Kind is
+            when Flag => Put_Line (Name);
+            when File_Name => Put_Line (Name & ":file:_files");
+            when Variable_Name => Put_Line (Name & "[" & Label & "]:environment variable:_parameters -g ""*export*""");
+            when Choice =>
+               for C of Values loop
+                  if C = ':' then
+                     Append (Escaped, '\');
+                  end if;
+                  Append (Escaped, C);
+               end loop;
+               Put_Line (Name & "[" & Label & "]:value:(" & To_String (Escaped) & ")");
+         end case;
+      elsif Key = Name and then Kind /= Flag then
+         Has_Value := True;
+         if Kind = Variable_Name then
+            Ada.Environment_Variables.Iterate (Variable'Access);
+         elsif Kind = Choice then
+            for I in Values'First .. Values'Last + 1 loop
+               if I > Values'Last or else Values (I) = ' ' then
+                  if Matches (Values (First .. I - 1)) then
+                     Put_Line (Lead & Values (First .. I - 1));
+                  end if;
+                  First := I + 1;
+               end if;
+            end loop;
+         end if;
+      elsif not Inline and then Matches (Name)
+        and then (PowerShell or else (Word'Length >= 2 and then Word (1 .. 2) = "--"))
+      then
+         Append (Candidates, Name & ASCII.LF);
+         if PowerShell and then Name = "--compression" then
+            Append (Candidates, Name & "=" & ASCII.LF);
+         end if;
+      end if;
+   end Option;
+begin
+   if not Fish and then not Zsh and then CLI.Argument_Count /= 3 then
+      CLI.Set_Exit_Status (CLI.Failure);
+      return;
+   end if;
+   Option ("--help");
+   Option ("--help-advanced");
+   Option ("--version");
+   Option ("--manifest");
+   Option ("--deterministic");
+   Option ("--dry-run");
+   Option ("--list", File_Name);
+   Option ("--list-json");
+   Option ("--verify", File_Name);
+   Option ("--extract", File_Name);
+   Option ("--output-dir", File_Name);
+   Option ("--only");
+   Option ("--exclude");
+   Option ("--skip-existing");
+   Option ("--overwrite");
+   Option ("--rename-existing");
+   Option ("--compression", Choice, "Compression mode", "auto store deflate bzip2 lzma zstd");
+   Option ("--symlinks", Choice, "Symlink handling", "skip store-link follow");
+   Option ("--ignore", File_Name);
+   Option ("--prefix");
+   Option ("--max-file-size");
+   Option ("--max-total-size");
+   Option ("--encrypt");
+   Option ("--password-file", File_Name);
+   Option ("--password-env", Variable_Name, "Password environment variable", "");
+   Option ("--password-prompt");
+   Option ("--cipher", Choice, "Encryption cipher", "aes256-gcm");
+   Option ("--catalog", File_Name);
+   Option ("--index", File_Name);
+   Option ("--query");
+   Option ("--list-archives");
+   Option ("--list-contents");
+   Option ("--verify-catalog");
+   Option ("--remote");
+   Option ("--remote-config", File_Name);
+   Option ("--upload");
+   Option ("--sync");
+   Option ("--restore-remote");
+   Option ("--remote-require-encrypted");
+   Option ("--remote-resume");
+   Option ("--create-job", File_Name);
+   Option ("--run-job", File_Name);
+   Option ("--job", File_Name);
+   Option ("--retention-policy", Choice, "Retention policy", "count: daily: weekly: monthly: tiered:");
+   Option ("--incremental-from", File_Name);
+   Option ("--incremental-from-manifest", File_Name);
+   Option ("--json-errors");
+   Option ("--pcloud-oauth-url");
+   Option ("--pcloud-oauth-token");
+   Option ("--proton-drive-login");
+   Option ("--pcloud-clean-temp");
+   Option ("--pcloud-check");
+   if Zsh then
+      Put_Line ("*:file:_files");
+   elsif not Has_Value then
+      declare
+         First : Positive := 1;
+         List : constant String := To_String (Candidates);
+      begin
+         for I in List'Range loop
+            if List (I) = ASCII.LF then
+               Put_Line (List (First .. I - 1));
+               First := I + 1;
+            end if;
+         end loop;
+      end;
+   end if;
+end Backup_Complete;

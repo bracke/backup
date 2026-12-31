@@ -204,12 +204,14 @@ failure semantics.
 
 The install target includes user-facing support files under `share`: localized
 messages at `share/backup/messages.catalog`, a man page at
-`share/man/man1/backup.1`, Bash, Fish, PowerShell, and Zsh completions under `share/completions`,
+`share/man/man1/backup.1`, Fish, PowerShell, and Zsh completions under `share/completions`,
 and an example job file under `share/examples/backup`.
 `tools/bin/package_release` stages the installed tree, writes a manifest, creates
-a tarball, and records a checksum for release-package smoke testing. The installed man page, advanced-help catalog entries, shell completions, generated Ada help-order package, and `docs/CLI_SURFACE.md` command-mode contract are generated from `tools/cli_surface.conf` by `tools/bin/generate_cli_surface` and checked by `tools/bin/check_cli_surface` during release verification. Bash completion can be enabled by sourcing `share/completions/backup.bash` or by
-installing it into a system Bash completion directory. Fish completion is
-provided as `share/completions/backup.fish`; PowerShell completion is
+a tarball, and records a checksum for release-package smoke testing. The installed man page, advanced-help catalog entries, shell completions, generated Ada help-order package, and `docs/CLI_SURFACE.md` command-mode contract are generated from `tools/cli_surface.conf` by `tools/bin/generate_cli_surface` and checked by `tools/bin/check_cli_surface` during release verification. Bash completion can be enabled with
+`complete -o default -C backup_complete backup` after installing the two executables on PATH.
+The Ada helper lists exported variable names for `--password-env`. Bash supplies filename completion.
+Fish, Zsh and PowerShell also require `backup_complete` on PATH. The bindings pass
+shell context to the same Ada option list. Fish completion is provided as `share/completions/backup.fish`; PowerShell completion is
 provided as `share/completions/backup.ps1`; Zsh completion is provided as
 `share/completions/_backup`.
 

@@ -1,3 +1,4 @@
+with Project_Tools.Files;
 with Ada.Calendar.Formatting;
 with Ada.Command_Line;
 with Ada.Containers;
@@ -9,11 +10,13 @@ with Ada.Text_IO;
 with Backup_Config;
 with Proton_Drive;
 with Proton_Drive.Accounts;
+with Proton_Drive.OpenPGP;
 with CryptoLib.Secure_Wipe;
 with Hostkit.Descriptors;
-with Hostkit.Terminal_Control;
+with Backup.Proton_Secret;
 with Backup.Proton_CLI;
 with Backup.Proton_Trees;
+with Backup.Proton_Services;
 
 with Backup.Catalog;
 with Backup.Paths;
@@ -258,50 +261,21 @@ package body Backup.CLI is
       return "external-drive-backup@0.1.0-alpha";
    end Proton_Default_App_Version;
 
-   function Proton_Secret (Label : String) return String is
-      package Terminal renames Hostkit.Terminal_Control;
-      Input : constant Hostkit.Descriptors.Descriptor := Hostkit.Descriptors.Standard_Input;
-      Saved : Terminal.Mode;
-      Hidden : Boolean := False;
-      Value : String (1 .. 1024);
-      Last : Natural;
-   begin
-      if not Terminal.Save_Mode (Input, Saved) or else not Terminal.Set_Echo (Input, False) then
-         raise Ada.Text_IO.Use_Error;
-      end if;
-      Hidden := True;
-      Ada.Text_IO.Put (Ada.Text_IO.Standard_Error, Label & ": ");
-      Ada.Text_IO.Flush (Ada.Text_IO.Standard_Error);
-      Ada.Text_IO.Get_Line (Value, Last);
-      if not Terminal.Restore_Mode (Input, Saved) then
-         raise Ada.Text_IO.Use_Error;
-      end if;
-      Hidden := False;
-      Ada.Text_IO.New_Line (Ada.Text_IO.Standard_Error);
-      if Last = Value'Last or else Last = 0 then
-         raise Ada.Text_IO.Data_Error;
-      end if;
-      return Result : constant String := Value (1 .. Last) do
-         CryptoLib.Secure_Wipe.Wipe (Value'Address, Value'Length);
-      end return;
-   exception
-      when others =>
-         CryptoLib.Secure_Wipe.Wipe (Value'Address, Value'Length);
-         if Hidden and then not Terminal.Restore_Mode (Input, Saved) then
-            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "Unable to restore terminal echo");
-         end if;
-         raise;
-   end Proton_Secret;
-
    function Native_Proton_Login
      (Path, Username : String; Existing : Boolean; Unlock, Listing : Boolean := False;
       Remote_Path, Destination : String := ""; Resume : Boolean := False;
       Action : Proton_Drive.Accounts.Drive_Action := Proton_Drive.Accounts.Read_Only;
       Recursive, Signing_Out, History, Quota, Dry_Run : Boolean := False;
       Revision_ID : String := ""; Require_Missing : Boolean := False;
-      Source : Proton_Drive.Accounts.Archive_State := Proton_Drive.Accounts.No_Archive) return Boolean
+      Source : Proton_Drive.Accounts.Archive_State := Proton_Drive.Accounts.No_Archive;
+      Share_ID, Signer_Email, Signer_Armor : String := "";
+      Lookup : Boolean := False; Fingerprint : String := "";
+      Contributors : Proton_Drive.Accounts.Contributor_Lists.Vector :=
+        Proton_Drive.Accounts.Contributor_Lists.Empty_Vector;
+      Link_Settings : Proton_Drive.Accounts.Link_Options := (others => <>)) return Boolean
    is
       package Accounts renames Proton_Drive.Accounts;
+      use type Accounts.Drive_Action;
       use type Accounts.Sync_Plan;
       use type Accounts.Transfer_Outcome;
       Item : Accounts.Account;
@@ -311,7 +285,7 @@ package body Backup.CLI is
       Preview_Base : aliased Unbounded_String;
       Archive_Size : Ada.Directories.File_Size := 0;
       Result : Proton_Drive.SDK_Status;
-      Diagnostic, Save_Error : Unbounded_String;
+      Diagnostic, Save_Error, Candidates, Certificate : Unbounded_String;
       procedure Show (Name : String; Folder : Boolean) is
       begin
          Ada.Text_IO.Put_Line (Name & (if Folder then "/" else ""));
@@ -351,7 +325,7 @@ package body Backup.CLI is
             when Ada.Directories.Name_Error | Ada.Directories.Use_Error => null;
          end;
          if Accounts.Upload_Block_Size (Archive_Size) = 0 then
-            Put_Styled_Error ("Quota comparison requires a nonempty regular file of at most 256 GiB");
+            Put_Styled_Error ("Quota comparison requires a nonempty regular file of at most 2 TiB");
             return False;
          end if;
       end if;
@@ -369,6 +343,12 @@ package body Backup.CLI is
          begin
             Rotation_Saved := Accounts.Save (Path, Key, Updated, Save_Error, Replacing => True);
          end Save_Rotation;
+
+         function Save_Key_History (Updated : in out Accounts.Account) return Boolean is
+         begin
+            Save_Rotation (Updated);
+            return Rotation_Saved;
+         end Save_Key_History;
       begin
          if Signing_Out then
             Result := Accounts.Logout_File (Path, Key, Diagnostic);
@@ -399,19 +379,29 @@ package body Backup.CLI is
             end if;
          end if;
 
+         if Lookup or else Fingerprint /= "" then
+            Result := Accounts.Lookup_Key
+              (Item, Signer_Email, Fingerprint, Candidates, Certificate, Diagnostic,
+               (if Lookup then Destination else ""), Save_Rotation'Access, Save_Key_History'Access);
+         else
+            Result := Proton_Drive.SDK_Ok;
+         end if;
          if Quota then
             Result := Accounts.Check_Quota (Item, Space, Diagnostic, Save_Rotation'Access);
-         else
+         elsif not Lookup and then Result = Proton_Drive.SDK_Ok then
             Result := Accounts.Check_Drive
               (Item, Diagnostic,
-               (if Unlock or else Listing or else Remote_Path /= ""
+               (if Action not in Accounts.List_Access .. Accounts.Decline_Invite
+                  and then (Unlock or else (Listing and then Action /= Accounts.List_Shares) or else Remote_Path /= "")
                 then (if Accounts.Configured (Accounts.Mailbox) then Accounts.Credential (Accounts.Mailbox)
                       else Proton_Secret ("Proton mailbox password")) else ""),
                (if Listing then Show'Access else null), Remote_Path, Destination, Resume, Action, Recursive,
                Revision_ID, (if History then Show_Revision'Access else null),
                (if Dry_Run then Plan'Access else null), (if Dry_Run then Preview_Base'Access else null),
                Require_Missing => Require_Missing, Report => Report'Access,
-               On_Refresh => (if Existing then Save_Rotation'Access else null), Source => Source);
+               On_Refresh => (if Existing then Save_Rotation'Access else null), Source => Source, Share_ID => Share_ID,
+               Signer_Email => Signer_Email, Contributors => Contributors, Link_Settings => Link_Settings,
+               Signer_Armor => (if Fingerprint = "" then Signer_Armor else To_String (Certificate)));
          end if;
          --  Give a failed rotation save one more chance, even if the request failed.
          if Existing and then Accounts.Refreshed (Item) and then not Rotation_Saved then
@@ -420,7 +410,7 @@ package body Backup.CLI is
                Put_Styled_Error ("Could not save the refreshed Proton session. You may need to sign in again.");
                if Result = Proton_Drive.SDK_Ok and then Report.Outcome = Accounts.No_Transfer
                  and then Action not in Accounts.Make_Folder | Accounts.Make_Path | Accounts.Trash_File
-                   | Accounts.Move_File | Accounts.Restore_Trash
+                   | Accounts.Move_File | Accounts.Move_Folder | Accounts.Restore_Trash | Accounts.Delete_Trash
                then
                   Wipe (Key);
                   return False;
@@ -444,7 +434,15 @@ package body Backup.CLI is
          Put_Styled_Error (To_String (Diagnostic));
          return False;
       end if;
-      if Dry_Run then
+      if Lookup then
+         if Destination = "" then
+            Ada.Text_IO.Put (To_String (Candidates));
+            Ada.Text_IO.Put_Line ("Confirm the full fingerprint with the owner before using it.");
+         else
+            Ada.Text_IO.Put_Line ("Saved the matching public certificate.");
+         end if;
+         return True;
+      elsif Dry_Run then
          if Length (Preview_Base) > 0 then
             Ada.Text_IO.Put_Line ("Active revision " & To_String (Preview_Base));
          end if;
@@ -473,17 +471,41 @@ package body Backup.CLI is
             Ada.Text_IO.Put_Line ("Archive fits the reported available space.");
          end if;
          return True;
+      elsif Action = Accounts.Share_Node then
+         Ada.Text_IO.Put_Line ("Share ID " & To_String (Report.Share_ID));
+         return True;
+      elsif Action in Accounts.Link_Viewer | Accounts.Link_Editor then
+         Ada.Text_IO.Put_Line ("Link ID " & To_String (Report.Link_ID));
+         Ada.Text_IO.Put_Line (To_String (Report.Public_URL));
+         return True;
+      elsif Action in Accounts.External_Viewer | Accounts.External_Editor then
+         Ada.Text_IO.Put_Line ("External invitation created for " & Signer_Email);
+         return True;
+      elsif Action in Accounts.Invite_Viewer | Accounts.Invite_Editor then
+         Ada.Text_IO.Put_Line ("Proton invitation created for " & Signer_Email);
+         return True;
+      elsif Action = Accounts.Accept_Invite then
+         Ada.Text_IO.Put_Line ("Proton membership confirmed for share " & Share_ID);
+         return True;
       elsif Listing or else History then
          return True;
-      elsif Remote_Path /= "" then
+      elsif Remote_Path /= "" or else (Share_ID /= "" and then Destination /= "") then
          case Report.Outcome is
             when Accounts.No_Transfer =>
                case Action is
+                  when Accounts.Set_Viewer | Accounts.Set_Editor =>
+                     Ada.Text_IO.Put_Line ("Proton share role confirmed.");
+                  when Accounts.Decline_Invite => Ada.Text_IO.Put_Line ("Proton invitation declined.");
+                  when Accounts.Revoke_Access => Ada.Text_IO.Put_Line ("Proton share access revoked.");
+                  when Accounts.Resend_Invite =>
+                     Ada.Text_IO.Put_Line ("Proton accepted the invitation resend request.");
                   when Accounts.Make_Path => Ada.Text_IO.Put_Line ("Proton folder path verified.");
                   when Accounts.Make_Folder => Ada.Text_IO.Put_Line ("Proton folder created.");
                   when Accounts.Trash_File =>
                      Ada.Text_IO.Put_Line ("Proton file moved to Trash. Link ID " & To_String (Report.Link_ID));
+                  when Accounts.Move_Folder => Ada.Text_IO.Put_Line ("Proton folder moved.");
                   when Accounts.Move_File => Ada.Text_IO.Put_Line ("Proton file moved.");
+                  when Accounts.Delete_Trash => Ada.Text_IO.Put_Line ("Proton item permanently deleted.");
                   when Accounts.Restore_Trash => Ada.Text_IO.Put_Line ("Proton item restored from Trash.");
                   when others =>
                      Put_Styled_Error ("Missing Proton transfer confirmation");
@@ -560,7 +582,7 @@ package body Backup.CLI is
       return True;
    exception
       when Accounts.Credential_Error =>
-         Put_Styled_Error ("Cannot read private Proton credential file");
+         Put_Styled_Error ("Cannot read Proton credentials from private files or the keyring");
          return False;
       when Ada.Text_IO.Use_Error | Ada.Text_IO.Data_Error | Ada.Text_IO.End_Error =>
          Put_Styled_Error ("Native Proton sign-in requires a terminal with hidden input and nonempty secrets");
@@ -2990,14 +3012,22 @@ package body Backup.CLI is
    function Sync_Tree (Args : String_Vectors.Vector) return Exit_Status is
       Prefix : constant String := "protondrive://my-files/";
       Two_Way, Preview : Boolean := False;
-      Seconds : Natural := 0;
+      Policy : Proton_Trees.Options;
+      Snapshot : aliased Proton_Trees.Watch_Cache;
+      Seconds : Natural renames Policy.Watch_Seconds;
+      use type Proton_Trees.Resolution;
       Totals : Proton_Trees.Summary;
       Diagnostic : Unbounded_String;
       Pos : Positive := 8;
       function Usage return Exit_Status is
       begin
          Put_Styled_Error ("Use --sync-tree --native SESSION --remote protondrive://my-files/FOLDER "
-                           & "LOCAL_DIR STATE_DIR [--two-way] [--dry-run | --watch SECONDS]");
+                           & "LOCAL_DIR STATE_DIR [--two-way] [--detect-renames] [--propagate-deletes] "
+                           & "[--skip-special] "
+                           & "[--remote-resume] [--sync-ignore FILE] "
+                           & "[--prefer-local | --prefer-remote | --keep-both | --ask-conflicts] "
+                           & "[--queue-offline] [--notify] "
+                           & "[--dry-run | --watch SECONDS]");
          return Failure;
       end Usage;
    begin
@@ -3006,10 +3036,42 @@ package body Backup.CLI is
       then
          return Usage;
       end if;
-      if Pos <= Args.Last_Index and then Args.Element (Pos) = "--two-way" then
-         Two_Way := True;
+      while Pos <= Args.Last_Index loop
+         declare
+            Arg : constant String := Args.Element (Pos);
+         begin
+            if Arg = "--two-way" and then not Two_Way then
+               Two_Way := True;
+            elsif Arg = "--remote-resume" and then not Policy.Resume then
+               Policy.Resume := True;
+            elsif Arg = "--sync-ignore" and then Length (Policy.Ignore_File) = 0 and then Pos < Args.Last_Index
+              and then Args.Element (Pos + 1) /= ""
+            then
+               Pos := Pos + 1;
+               Policy.Ignore_File := To_Unbounded_String (Args.Element (Pos));
+            elsif Arg = "--queue-offline" and then not Policy.Queue_Offline then
+               Policy.Queue_Offline := True;
+            elsif Arg = "--notify" and then not Policy.Notify then
+               Policy.Notify := True;
+            elsif Arg = "--detect-renames" and then not Policy.Detect_Renames then
+               Policy.Detect_Renames := True;
+            elsif Arg = "--skip-special" and then not Policy.Skip_Special then
+               Policy.Skip_Special := True;
+            elsif Arg = "--propagate-deletes" and then not Policy.Propagate_Deletes then
+               Policy.Propagate_Deletes := True;
+            elsif Arg in "--prefer-local" | "--prefer-remote" | "--keep-both" | "--ask-conflicts"
+              and then Policy.Resolve = Proton_Trees.Report_Conflict
+            then
+               Policy.Resolve := (if Arg = "--prefer-local" then Proton_Trees.Prefer_Local
+                                  elsif Arg = "--keep-both" then Proton_Trees.Keep_Both
+                                  elsif Arg = "--ask-conflicts" then Proton_Trees.Ask
+                                  else Proton_Trees.Prefer_Remote);
+            else
+               exit;
+            end if;
+         end;
          Pos := Pos + 1;
-      end if;
+      end loop;
       if Pos = Args.Last_Index and then Args.Element (Pos) = "--dry-run" then
          Preview := True;
       elsif Pos + 1 = Args.Last_Index and then Args.Element (Pos) = "--watch" then
@@ -3030,25 +3092,260 @@ package body Backup.CLI is
       declare
          URL : constant String := Args.Element (5);
       begin
+         if Policy.Resolve = Proton_Trees.Ask and then not Preview
+           and then (Seconds > 0 or else not Hostkit.Descriptors.Is_Terminal (Hostkit.Descriptors.Standard_Input))
+         then
+            Put_Styled_Error ("--ask-conflicts requires an interactive single pass");
+            return Failure;
+         end if;
          loop
             if Preview then
                Ada.Text_IO.Put_Line ("Dry run. No sync changes will be applied.");
             end if;
             if not Proton_Trees.Run
               (Args.Element (3), URL (Prefix'Length + 1 .. URL'Last), Args.Element (6), Args.Element (7),
-               Two_Way, Preview, Totals, Diagnostic)
+               Two_Way, Preview, Totals, Diagnostic, Policy => Policy,
+               Snapshot => (if Seconds > 0 then Snapshot'Access else null))
             then
                Put_Styled_Error (To_String (Diagnostic));
-               return Failure;
+               if Seconds = 0 or else not Totals.Deferred then
+                  return Failure;
+               end if;
+               delay Duration (Seconds);
+            else
+               Ada.Text_IO.Put_Line ("Uploads" & Totals.Uploaded'Image & ". Downloads" & Totals.Downloaded'Image
+                                     & ". Unchanged" & Totals.Unchanged'Image & ". Folders" & Totals.Folders'Image
+                                     & ". Renamed" & Totals.Renamed'Image & ". Removed" & Totals.Removed'Image & ".");
             end if;
-            Ada.Text_IO.Put_Line ("Uploads" & Totals.Uploaded'Image & ". Downloads" & Totals.Downloaded'Image
-                                  & ". Unchanged" & Totals.Unchanged'Image & ". Folders" & Totals.Folders'Image & ".");
             exit when Seconds = 0;
-            delay Duration (Seconds);
          end loop;
       end;
       return Success;
    end Sync_Tree;
+
+   function Read_Public_Key (File : String) return String is
+   begin
+      if Hostkit.Fs.Is_Link (File) or else Ada.Directories.Kind (File) /= Ada.Directories.Ordinary_File
+        or else Ada.Directories.Size (File) not in 1 .. 65_536
+      then
+         return "";
+      end if;
+      return Project_Tools.Files.Read_Raw_File (File);
+   exception
+      when Ada.Directories.Name_Error | Ada.Directories.Use_Error => return "";
+   end Read_Public_Key;
+
+   function Check_Public_Key (Email, File : String) return Exit_Status is
+      Can_Invite : Boolean;
+      Fingerprint : constant String :=
+        Proton_Drive.OpenPGP.Check_Certificate (Read_Public_Key (File), Email, Can_Invite);
+   begin
+      if Fingerprint = "" then
+         Put_Styled_Error ("Cannot verify this certificate. Check the email, public key and expiration dates.");
+         return Failure;
+      end if;
+      Ada.Text_IO.Put_Line ("Primary fingerprint " & Fingerprint);
+      Ada.Text_IO.Put_Line (if Fingerprint'Length = 64 and then not Can_Invite then
+                               "V6 signature verification supported. Invitation encryption is unavailable."
+                            elsif Can_Invite then "Signing and invitation encryption supported."
+                            else "Signing only. No supported encryption subkey.");
+      Ada.Text_IO.Put_Line ("Confirm this fingerprint with the owner before trusting the key.");
+      return Success;
+   end Check_Public_Key;
+
+   function Share_With_Key (Args : String_Vectors.Vector) return Exit_Status is
+      package Native renames Proton_Drive.Accounts;
+      Inviting : constant Boolean := Args.Element (2) = "--invite-native";
+      Joining : constant Boolean := Args.Element (2) = "--accept-native";
+      Listing : constant Boolean := Args.Element (2) = "--list-share-native";
+      Direct : constant Boolean := Args.Element (2) = "--restore-shared-file-native";
+      Upload : constant Boolean := Args.Element (2) = "--upload-share-native";
+      Sync : constant Boolean := Args.Element (2) = "--sync-share-native";
+      Last : Natural := Args.Last_Index;
+      Resume : Boolean := False;
+      Email, Armor, Pin : Unbounded_String;
+      Contributors : Native.Contributor_Lists.Vector;
+      Selector : constant String := (if Inviting then "--recipient" else "--signer");
+      Invalid : exception;
+   begin
+      while Last >= 7 and then Args.Element (Last - 2) = "--contributor" loop
+         if Joining or else Inviting or else Contributors.Last_Index >= Native.Max_Contributors then
+            raise Invalid;
+         end if;
+         declare
+            Address : constant String := Args.Element (Last - 1);
+            Certificate : constant String := Read_Public_Key (Args.Element (Last));
+         begin
+            if Certificate = "" or else Address = "" or else (for some C of Contributors => C.Email = Address) then
+               raise Invalid;
+            end if;
+            Contributors.Append
+              (Native.Contributor'(To_Unbounded_String (Address), To_Unbounded_String (Certificate)));
+         end;
+         Last := Last - 3;
+      end loop;
+      if Last >= 8 and then Args.Element (Last - 3) = Selector
+        and then Args.Element (Last - 1) = "--fingerprint"
+      then
+         Email := To_Unbounded_String (Args.Element (Last - 2));
+         Pin := To_Unbounded_String (Args.Element (Last));
+         if Length (Email) = 0 or else Length (Pin) not in 40 | 64 then
+            raise Invalid;
+         end if;
+         Last := Last - 4;
+      elsif Last >= 7 and then Args.Element (Last - 2) = Selector then
+         declare
+            File : constant String := Args.Element (Last);
+         begin
+            Email := To_Unbounded_String (Args.Element (Last - 1));
+            Armor := To_Unbounded_String (Read_Public_Key (File));
+            if Length (Email) = 0 or else Length (Armor) = 0 then
+               raise Invalid;
+            end if;
+            Last := Last - 3;
+         end;
+      end if;
+      if Inviting or else Joining then
+         if Last /= 5 or else (Length (Armor) = 0 and then Length (Pin) = 0)
+           or else (Inviting and then Args.Element (5) not in "viewer" | "editor")
+         then
+            raise Invalid;
+         end if;
+         return (if Native_Proton_Login
+                   (Args.Element (3), "", True, Unlock => True, Share_ID => Args.Element (4),
+                    Destination => (if Joining then Args.Element (5) else ""),
+                    Action => (if Joining then Native.Accept_Invite
+                               elsif Args.Element (5) = "viewer" then Native.Invite_Viewer else Native.Invite_Editor),
+                    Signer_Email => To_String (Email), Signer_Armor => To_String (Armor),
+                    Fingerprint => To_String (Pin), Contributors => Contributors)
+                 then Success else Failure);
+      end if;
+      if not Listing and then Last > 4 and then Args.Element (Last) = "--remote-resume" then
+         Resume := True;
+         Last := Last - 1;
+      end if;
+      if Upload or else Sync then
+         declare
+            Guard : constant String := (if Sync and then Last >= 7 then Args.Element (7) else "");
+         begin
+            if (if Upload then Last /= 6
+                else not ((Guard = "--dry-run" and then Last = 7 and then not Resume)
+                  or else (Guard = "--if-missing" and then Last = 7)
+                  or else (Guard = "--if-revision" and then Last = 8
+                           and then Native.Valid_Revision_ID (Args.Element (8)))))
+              or else Args.Element (4) = "" or else Args.Element (5) in "" | "--signer" | "--contributor"
+              or else Args.Element (6) in "" | "--signer" | "--contributor"
+            then
+               raise Invalid;
+            end if;
+            return (if Native_Proton_Login
+                      (Args.Element (3), "", True, Share_ID => Args.Element (4),
+                       Remote_Path => Args.Element (5), Destination => Args.Element (6),
+                       Action => (if Upload then Native.Upload_With_Parents else Native.Sync_File),
+                       Resume => Resume, Dry_Run => Guard = "--dry-run", Require_Missing => Guard = "--if-missing",
+                       Revision_ID => (if Guard = "--if-revision" then Args.Element (8) else ""),
+                       Signer_Email => To_String (Email), Signer_Armor => To_String (Armor),
+                       Fingerprint => To_String (Pin), Contributors => Contributors)
+                    then Success else Failure);
+         end;
+      end if;
+      if (if Listing then Last not in 4 .. 5 elsif Direct then Last /= 5 else Last /= 6)
+        or else Args.Element (4) = "" or else (Last >= 5 and then Args.Element (5) in "" | "--signer" | "--contributor")
+        or else (not Listing and then Args.Element (Last) in "" | "--signer" | "--contributor")
+      then
+         raise Invalid;
+      end if;
+      return (if Native_Proton_Login
+                (Args.Element (3), "", True, Unlock => True, Listing => Listing, Share_ID => Args.Element (4),
+                 Remote_Path => (if Direct or else Last = 4 then "" else Args.Element (5)),
+                 Destination => (if Listing then "" else Args.Element (Last)), Resume => Resume,
+                 Signer_Email => To_String (Email), Signer_Armor => To_String (Armor),
+                    Fingerprint => To_String (Pin), Contributors => Contributors)
+              then Success else Failure);
+   exception
+      when Invalid | Ada.Directories.Name_Error | Ada.Directories.Use_Error =>
+         Put_Styled_Error
+           (if Inviting then "Expected SESSION SHARE_ID viewer|editor --recipient EMAIL PUBLIC_KEY.asc"
+            elsif Joining then "Expected SESSION SHARE_ID INVITATION_ID --signer EMAIL PUBLIC_KEY.asc"
+            else "Check share paths, --signer EMAIL KEY.asc and --contributor EMAIL KEY.asc");
+         return Failure;
+   end Share_With_Key;
+
+   function Share_Management (Args : String_Vectors.Vector) return Exit_Status is
+      package Native renames Proton_Drive.Accounts;
+      use type Ada.Calendar.Time;
+      Last : Natural := Args.Last_Index;
+      Verb : constant String := Args.Element (2);
+      Settings : Native.Link_Options;
+      Invalid : exception;
+   begin
+      if Verb = "--create-share-native" then
+         if Last /= 4 or else not Native.Valid_Creation_Path (Args.Element (4)) then
+            raise Invalid;
+         end if;
+         return (if Native_Proton_Login (Args.Element (3), "", True, Remote_Path => Args.Element (4),
+                                         Action => Native.Share_Node)
+                 then Success else Failure);
+      end if;
+      if Last < 6 or else Args.Element (5) not in "viewer" | "editor"
+        or else not Native.Valid_Revision_ID (Args.Element (4))
+      then
+         raise Invalid;
+      end if;
+      if Verb = "--invite-external-native" then
+         if Last /= 6 then
+            raise Invalid;
+         end if;
+         return (if Native_Proton_Login
+                   (Args.Element (3), "", True, Unlock => True, Share_ID => Args.Element (4),
+                    Action => (if Args.Element (5) = "viewer" then Native.External_Viewer else Native.External_Editor),
+                    Signer_Email => Args.Element (6))
+                 then Success else Failure);
+      end if;
+      if Args.Element (6) /= "never" then
+         if Args.Element (6)'Length not in 1 .. 12 or else (for some C of Args.Element (6) => C not in '0' .. '9') then
+            raise Invalid;
+         end if;
+         Settings.Expiration := Long_Long_Integer'Value (Args.Element (6));
+         if Settings.Expiration <= Long_Long_Integer
+           (Ada.Calendar.Clock - Ada.Calendar.Formatting.Time_Of (1970, 1, 1, Time_Zone => 0))
+         then
+            raise Invalid;
+         end if;
+      end if;
+      if Args.Last_Element in "--password" | "--clear-password" then
+         Settings.Replace_Password := True;
+         Last := Last - 1;
+      end if;
+      if (Last /= 6 and then (Last /= 8 or else Args.Element (7) /= "--update"
+                             or else not Native.Valid_Revision_ID (Args.Element (8))))
+        or else (Last = 6 and then Args.Last_Element = "--clear-password")
+      then
+         raise Invalid;
+      end if;
+      if Args.Last_Element = "--password" then
+         declare
+            Password : String := Proton_Secret ("New public link password (up to 60 bytes)");
+         begin
+            if Password'Length > 60 or else Password /= Proton_Secret ("Confirm public link password") then
+               CryptoLib.Secure_Wipe.Wipe (Password'Address, Password'Length);
+               Put_Styled_Error ("Invalid or mismatched public link password");
+               return Failure;
+            end if;
+            Settings.Password := To_Unbounded_String (Password);
+            CryptoLib.Secure_Wipe.Wipe (Password'Address, Password'Length);
+         end;
+      end if;
+      return (if Native_Proton_Login
+                (Args.Element (3), "", True, Unlock => True, Share_ID => Args.Element (4),
+                 Action => (if Args.Element (5) = "viewer" then Native.Link_Viewer else Native.Link_Editor),
+                 Destination => (if Last = 8 then Args.Element (8) else ""), Link_Settings => Settings)
+              then Success else Failure);
+   exception
+      when Invalid | Constraint_Error =>
+         Put_Styled_Error ("Check share arguments, viewer or editor role, and future Unix expiry or never");
+         return Failure;
+   end Share_Management;
 
    function Native_Trash (Args : String_Vectors.Vector) return Exit_Status is
       use Proton_Drive.Accounts;
@@ -3135,6 +3432,78 @@ package body Backup.CLI is
            ("--pcloud-oauth-token requires CLIENT_ID CLIENT_SECRET CODE REDIRECT_URI [API_BASE]",
             Wants_JSON_Errors (Arguments));
          return Failure;
+      elsif not Arguments.Is_Empty and then Arguments.First_Element = "--sync-service" and then
+        (Arguments.Last_Index = 2 or else (Arguments.Last_Index = 3 and then Arguments.Last_Element = "--advanced"))
+      then
+         return (if Proton_Services.Run (Arguments.Element (2), Advanced => Arguments.Last_Index = 3)
+                 then Success else Failure);
+      elsif Arguments.Last_Index = 2 and then Arguments.First_Element in "--sync-pause" | "--sync-resume" then
+         if Proton_Trees.Pause (Arguments.Element (2), Arguments.First_Element = "--sync-pause") then
+            return Success;
+         end if;
+         Put_Styled_Error ("Cannot change sync pause state. Check the private state directory.");
+         return Failure;
+      elsif Arguments.Last_Index = 2 and then Arguments.First_Element = "--sync-dashboard" then
+         declare
+            use Hostkit.Descriptors;
+            State : constant String := Arguments.Element (2);
+            Interactive : constant Boolean := Is_Terminal (Standard_Input) and then Is_Terminal (Standard_Output);
+            Key : Character;
+            Ready : Boolean;
+         begin
+            if not Ada.Directories.Exists (State) or else Hostkit.Fs.Is_Link (State)
+              or else Ada.Directories.Kind (State) /= Ada.Directories.Directory
+            then
+               Put_Styled_Error ("Expected --sync-dashboard STATE_DIR");
+               return Failure;
+            end if;
+            loop
+               declare
+                  Last : constant String := Proton_Trees.Last_Status (State);
+               begin
+                  if Interactive then
+                     Ada.Text_IO.Put (ASCII.ESC & "[2J" & ASCII.ESC & "[H");
+                  end if;
+                  Ada.Text_IO.Put_Line ("Proton Drive    |    Sync status");
+                  if Proton_Trees.Is_Paused (State) then
+                     Ada.Text_IO.Put_Line ("Pause requested");
+                  end if;
+                  Ada.Text_IO.Put_Line ((if Last = "" then "No recorded result available." else Last));
+                  exit when not Interactive;
+                  Ada.Text_IO.Put_Line ("P  pause/resume    R  refresh    Q  quit    Refresh every 2 seconds");
+                  Ada.Text_IO.Flush;
+                  for Tick in 1 .. 20 loop
+                     Ada.Text_IO.Get_Immediate (Key, Ready);
+                     if Ready and then Key in 'q' | 'Q' then
+                        return Success;
+                     end if;
+                     if Ready and then Key in 'p' | 'P' then
+                        if not Proton_Trees.Pause (State, not Proton_Trees.Is_Paused (State)) then
+                           Put_Styled_Error ("Cannot change sync pause state");
+                           return Failure;
+                        end if;
+                        exit;
+                     end if;
+                     exit when Ready and then Key in 'r' | 'R';
+                     delay 0.1;
+                  end loop;
+               end;
+            end loop;
+            return Success;
+         end;
+      elsif not Arguments.Is_Empty and then Arguments.First_Element = "--sync-status" then
+         if Arguments.Last_Index = 2 then
+            declare
+               Last : constant String := Proton_Trees.Last_Status (Arguments.Element (2));
+            begin
+               if Last /= "" then
+                  Ada.Text_IO.Put_Line (Last);
+                  return Success;
+               end if;
+            end;
+         end if;
+         Put_Styled_Error ("Expected --sync-status STATE_DIR with a recorded Proton sync");
+         return Failure;
       elsif not Arguments.Is_Empty and then Arguments.First_Element = "--sync-tree" then
          return Sync_Tree (Arguments);
       elsif Ada.Command_Line.Argument_Count >= 2
@@ -3142,6 +3511,28 @@ package body Backup.CLI is
         and then Ada.Command_Line.Argument (2) = "--native"
       then
          return Native_Transfer (Arguments);
+      elsif Arguments.Last_Index in 4 | 7 and then Arguments.First_Element = "--proton-drive-login"
+        and then Arguments.Element (2) = "--lookup-key-native"
+        and then (Arguments.Last_Index = 4 or else
+                    (Arguments.Element (5) = "--fingerprint" and then Arguments.Element (6) /= ""
+                     and then Arguments.Element (7) /= ""))
+      then
+         return (if Native_Proton_Login
+                   (Arguments.Element (3), "", True, Lookup => True, Signer_Email => Arguments.Element (4),
+                    Fingerprint => (if Arguments.Last_Index = 7 then Arguments.Element (6) else ""),
+                    Destination => (if Arguments.Last_Index = 7 then Arguments.Element (7) else ""))
+                 then Success else Failure);
+      elsif Arguments.Last_Index = 4 and then Arguments.First_Element = "--proton-drive-login"
+        and then Arguments.Element (2) = "--check-key-native"
+      then
+         return Check_Public_Key (Arguments.Element (3), Arguments.Element (4));
+      elsif Ada.Command_Line.Argument_Count = 5 and then Ada.Command_Line.Argument (1) = "--proton-drive-login"
+        and then Ada.Command_Line.Argument (2) = "--restore-parts-native"
+      then
+         return (if Native_Proton_Login (Arguments.Element (3), "", True, Remote_Path => Arguments.Element (4),
+                                         Destination => Arguments.Element (5),
+                                         Action => Proton_Drive.Accounts.Restore_Parts)
+                 then Success else Failure);
       elsif Ada.Command_Line.Argument_Count = 4 and then Ada.Command_Line.Argument (1) = "--proton-drive-login"
         and then Ada.Command_Line.Argument (2) = "--revisions-native"
       then
@@ -3164,10 +3555,81 @@ package body Backup.CLI is
                                          Action => Proton_Drive.Accounts.Make_Folder)
                  then Success else Failure);
       elsif Arguments.Last_Index >= 2 and then Arguments.First_Element = "--proton-drive-login"
-        and then Arguments.Element (2) in "--move-native" | "--untrash-native"
+        and then Arguments.Element (2) in "--create-share-native" | "--invite-external-native" | "--public-link-native"
+      then
+         return Share_Management (Arguments);
+      elsif Arguments.Last_Index >= 2 and then Arguments.First_Element = "--proton-drive-login"
+        and then Arguments.Element (2) in "--shares-native" | "--list-share-native" | "--restore-share-native"
+          | "--upload-share-native" | "--sync-share-native" | "--restore-shared-file-native"
+          | "--share-access-native" | "--inbox-native" | "--decline-native" | "--invite-native" | "--accept-native"
+      then
+         if Arguments.Element (2) = "--shares-native" and then Arguments.Last_Index = 3 then
+            return (if Native_Proton_Login (Arguments.Element (3), "", True, Listing => True,
+                                            Action => Proton_Drive.Accounts.List_Shares)
+                    then Success else Failure);
+         elsif Arguments.Element (2) = "--inbox-native" and then Arguments.Last_Index = 3 then
+            return (if Native_Proton_Login (Arguments.Element (3), "", True, Listing => True,
+                                            Action => Proton_Drive.Accounts.List_Inbox)
+                    then Success else Failure);
+         elsif Arguments.Element (2) = "--decline-native" and then Arguments.Last_Index = 5 then
+            return (if Native_Proton_Login
+                      (Arguments.Element (3), "", True, Share_ID => Arguments.Element (4),
+                       Destination => Arguments.Element (5), Action => Proton_Drive.Accounts.Decline_Invite)
+                    then Success else Failure);
+         elsif Arguments.Element (2) = "--share-access-native" and then Arguments.Last_Index in 5 | 7
+           and then Arguments.Element (5) in "members" | "invitations" | "external-invitations" | "links"
+           and then (Arguments.Last_Index = 5 or else
+                     Arguments.Element (7) in "viewer" | "editor" | "revoke" | "resend")
+         then
+            declare
+               package Native renames Proton_Drive.Accounts;
+               Listing : constant Boolean := Arguments.Last_Index = 5;
+               Action : constant Native.Drive_Action :=
+                 (if Listing then Native.List_Access
+                  elsif Arguments.Element (7) = "viewer" then Native.Set_Viewer
+                  elsif Arguments.Element (7) = "editor" then Native.Set_Editor
+                  elsif Arguments.Element (7) = "revoke" then Native.Revoke_Access
+                  else Native.Resend_Invite);
+            begin
+               return (if Native_Proton_Login
+                         (Arguments.Element (3), "", True, Listing => Listing, Share_ID => Arguments.Element (4),
+                          Remote_Path => Arguments.Element (5), Action => Action,
+                          Destination => (if Listing then "" else Arguments.Element (6)))
+                       then Success else Failure);
+            end;
+         elsif Arguments.Element (2) in "--list-share-native" | "--restore-shared-file-native"
+           | "--restore-share-native" | "--invite-native" | "--accept-native"
+           | "--upload-share-native" | "--sync-share-native"
+         then
+            return Share_With_Key (Arguments);
+         end if;
+         Put_Styled_Error ("Expected a session file, share ID and paths for this share operation");
+         return Failure;
+      elsif Arguments.Last_Index >= 2 and then Arguments.First_Element = "--proton-drive-login"
+        and then Arguments.Element (2) in "--list-trash-native" | "--list-trash-names-native" | "--delete-trash-native"
+      then
+         if Arguments.Element (2) in "--list-trash-native" | "--list-trash-names-native"
+           and then Arguments.Last_Index = 3
+         then
+            return (if Native_Proton_Login (Arguments.Element (3), "", True, Listing => True,
+                                            Action => (if Arguments.Element (2) = "--list-trash-native"
+                                                       then Proton_Drive.Accounts.List_Trash
+                                                       else Proton_Drive.Accounts.List_Trash_Names))
+                    then Success else Failure);
+         elsif Arguments.Element (2) = "--delete-trash-native" and then Arguments.Last_Index = 5
+           and then Arguments.Element (5) = "--permanent"
+         then
+            return (if Native_Proton_Login (Arguments.Element (3), "", True, Remote_Path => Arguments.Element (4),
+                                            Action => Proton_Drive.Accounts.Delete_Trash)
+                    then Success else Failure);
+         end if;
+         Put_Styled_Error ("Expected --list-trash-native SESSION or --delete-trash-native SESSION LINK_ID --permanent");
+         return Failure;
+      elsif Arguments.Last_Index >= 2 and then Arguments.First_Element = "--proton-drive-login"
+        and then Arguments.Element (2) in "--move-native" | "--move-folder-native" | "--untrash-native"
       then
          declare
-            Moving : constant Boolean := Arguments.Element (2) = "--move-native";
+            Moving : constant Boolean := Arguments.Element (2) /= "--untrash-native";
          begin
             if Arguments.Last_Index /= (if Moving then 5 else 4) then
                Put_Styled_Error ("Expected --move-native SESSION SOURCE DEST or --untrash-native SESSION LINK_ID");
@@ -3176,7 +3638,9 @@ package body Backup.CLI is
             return (if Native_Proton_Login
                       (Arguments.Element (3), "", True, Remote_Path => Arguments.Element (4),
                        Destination => (if Moving then Arguments.Element (5) else ""),
-                       Action => (if Moving then Proton_Drive.Accounts.Move_File
+                       Action => (if Arguments.Element (2) = "--move-folder-native"
+                                  then Proton_Drive.Accounts.Move_Folder
+                                  elsif Moving then Proton_Drive.Accounts.Move_File
                                   else Proton_Drive.Accounts.Restore_Trash))
                     then Success else Failure);
          end;
@@ -3223,8 +3687,7 @@ package body Backup.CLI is
                                          Signing_Out => Ada.Command_Line.Argument (2) = "--logout-native")
                  then Success else Failure);
       elsif Ada.Command_Line.Argument_Count >= 2 and then Ada.Command_Line.Argument (1) = "--proton-drive-login"
-        and then Ada.Command_Line.Argument (2) in "--native" | "--check-native" | "--unlock-native" | "--list-native"
-          | "--mkdir-native" | "--logout-native" | "--revisions-native" | "--quota-native"
+        and then Is_Option (Ada.Command_Line.Argument (2))
       then
          Put_Styled_Error ("Invalid native Proton login arguments. See --help-advanced");
          return Failure;

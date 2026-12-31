@@ -21,7 +21,8 @@ package Proton_Drive is
       SDK_HTTP_Failed,
       SDK_Not_Found,
       SDK_Rate_Limited,
-      SDK_Content_Mismatch);
+      SDK_Content_Mismatch,
+      SDK_Offline);
 
    type Node_Kind is (Node_File, Node_Folder);
 
@@ -40,6 +41,8 @@ package Proton_Drive is
       Access_Token  : Ada.Strings.Unbounded.Unbounded_String;
       Refresh_Token : Ada.Strings.Unbounded.Unbounded_String;
       Address_Id    : Ada.Strings.Unbounded.Unbounded_String;
+      --  One challenged login request only. Never persisted with account credentials.
+      Verification_Method, Verification_Token : Ada.Strings.Unbounded.Unbounded_String;
    end record;
 
    type User_Address_Info is record
@@ -245,6 +248,9 @@ package Proton_Drive is
      (Config : Client_Config;
       Size   : Interfaces.Unsigned_64) return Upload_Plan;
 
+   function Next_Chunk_Size
+     (Plan : Upload_Plan; Offset : Interfaces.Unsigned_64) return Natural;
+
    function Supports_Streaming_Transfer (Config : Client_Config) return Boolean;
 
    function Refresh_Session
@@ -365,6 +371,7 @@ private
    function Decode_Base64 (Value : String) return Ada.Streams.Stream_Element_Array;
    function SHA256_Of (Text : String) return CryptoLib.Hashes.SHA256_Digest;
    function SHA256_Hex (Text : String) return String;
+   function Percent_Encode (Text : String) return String;
    function Hex_Text (Text : String) return String;
    function HMAC_SHA256_Hex (Key : String; Message : String) return String;
    function JSON_Pair (Name : String; Value : String) return String;

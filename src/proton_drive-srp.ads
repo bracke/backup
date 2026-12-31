@@ -18,6 +18,7 @@ package Proton_Drive.SRP is
 
    --  Returns an empty string on unsupported password or malformed salt.
    function Key_Password (Password, Encoded_Salt : String) return String;
+   function Verifier (Password, Salt, Signed_Modulus : String) return String;
 private
    type Proofs is record
       Public, Client, Server : Encoded_Value := [others => ' '];

@@ -688,7 +688,7 @@ package body Backup.Remote is
             return Remote_Not_Found;
          when Proton_Drive.SDK_Content_Mismatch =>
             return Remote_Verify_Failed;
-         when Proton_Drive.SDK_Rate_Limited =>
+         when Proton_Drive.SDK_Rate_Limited | Proton_Drive.SDK_Offline =>
             return Remote_Timeout;
          when Proton_Drive.SDK_HTTP_Failed =>
             return Remote_Write_Failed;
@@ -773,7 +773,8 @@ package body Backup.Remote is
          case Action is
             when Proton_CLI.Upload =>
                return Proton_Drive_Status (Proton_Drive.Upload_File
-                 (Client, To_String (Location.Namespace), Local, Name, Diagnostic));
+                 (Client, (if Path = Name then "" else Path (Path'First .. Path'Last - Name'Length - 1)),
+                  Local, Name, Diagnostic));
             when Proton_CLI.Download =>
                return Proton_Drive_Status (Proton_Drive.Download_File (Client, Path, Local, Diagnostic));
             when Proton_CLI.Trash =>
@@ -7497,7 +7498,7 @@ package body Backup.Remote is
                return Remote_Invalid_URL;
             elsif not Native.Configured (Native.Session_Key) or else not Native.Configured (Native.Mailbox) then
                Diagnostic := To_Unbounded_String
-                 ("Set BACKUP_PROTON_SESSION_KEY_FILE and BACKUP_PROTON_MAILBOX_PASSWORD_FILE");
+                 ("Set both Proton credential file variables or BACKUP_PROTON_KEYRING_ACCOUNT");
                return Remote_Authentication_Failed;
             end if;
          elsif Official_Proton (Location, Options) then

@@ -143,6 +143,24 @@ package body Proton_Drive.SRP is
       return Value;
    end Reduced;
 
+   function Verifier (Password, Salt, Signed_Modulus : String) return String is
+      G : constant Number := [256 => 2, others => 0];
+      N, X : Number;
+   begin
+      N := Flip (Modulus (Signed_Modulus));
+      if N (1) < 128 or else N (256) mod 8 /= 3 then
+         return "";
+      end if;
+      X := Flip (Expand (To_Bytes (Bcrypt_Hash (Password, Decode_Base64 (Salt) & To_Bytes ("proton"))) & Flip (N)));
+      return Result : constant String := Encode (Flip (CryptoLib.Modexp.Mod_Exp (G, X, N))) do
+         CryptoLib.Secure_Wipe.Wipe (X'Address, 256);
+      end return;
+   exception
+      when others =>
+         CryptoLib.Secure_Wipe.Wipe (X'Address, 256);
+         return "";
+   end Verifier;
+
    function Generate
      (Version : Natural;
       Password, Salt, Signed_Modulus, Server_Ephemeral : String;

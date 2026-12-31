@@ -3,10 +3,11 @@ with Hostkit.Descriptors;
 with Hostkit.Metadata;
 separate (Proton_Drive.Accounts)
 function Download
-  (Doc : J.Document; File : J.Node; Node, Address_Key : PGP.Key;
+  (Doc : J.Document; File : J.Node; Node, Address_Key : PGP.Key; Signers : Address_Signers;
    ID, Email, Destination, Revision_ID : String; Item : Account;
    Resume : Boolean; Action : Drive_Action; Diagnostic : out Unbounded_String;
-   Completed : in out Transfer_Report) return SDK_Status
+   Completed : in out Transfer_Report;
+   Limit : Ada.Directories.File_Size := Ada.Directories.File_Size'Last) return SDK_Status
 is
    use GNAT.OS_Lib;
    package Handles renames Hostkit.Descriptors;
@@ -24,7 +25,7 @@ is
    function Resource return String is (To_String (Item.Volume_Id) & "/files/" & ID & "/revisions/" & Version);
    Content : PGP.Content_Key;
    type Reference is record
-      URL, Token, Digest : Unbounded_String;
+      URL, Token, Digest, Enc_Signature : Unbounded_String;
       Cached : Boolean := False;
       Identity : Meta.Entry_Identity;
       Revision : Meta.Entry_Revision;
@@ -32,6 +33,7 @@ is
    package References is new Ada.Containers.Vectors (Positive, Reference);
    Blocks : References.Vector;
    Manifest, Signature : Unbounded_String;
+   Manifest_Signer : Positive := Signers'First;
    Page : J.Document;
    Reply : Unbounded_String;
    Part : constant String := Destination & ".proton-part";
@@ -132,6 +134,9 @@ is
             Compare_Block (Data);
          end if;
       else
+         if Data'Length > Limit - Written then
+            raise Invalid_Response;
+         end if;
          while Pos <= Data'Last loop
             case Handles.Write (Part_Handle, Data (Pos .. Data'Last), Last) is
                when Handles.Transfer_Ok =>
@@ -213,16 +218,21 @@ is
                   end if;
                   Blocks.Append (Reference'(To_Unbounded_String (URL),
                                             To_Unbounded_String (Field (Page, B, "Token")), Add_Hash (B),
+                                            To_Unbounded_String (Block_Signature (Page, B, Email)),
                                             others => <>));
                   Next_Index := Next_Index + 1;
                end;
             end loop;
          end;
       end loop;
-      if Blocks.Is_Empty or else not PGP.Verify (Address_Key, To_String (Manifest), To_String (Signature)) then
-         raise Rejected;
-      end if;
-      return SDK_Ok;
+      --  All block signatures must match the key that verified this revision.
+      for I in Signers'Range loop
+         if PGP.Verify (Signers (I), To_String (Manifest), To_String (Signature)) then
+            Manifest_Signer := I;
+            return SDK_Ok;
+         end if;
+      end loop;
+      raise Rejected;
    end Read_Manifest;
 
    --  Only an explicit pinned restore can select the saved revision.
@@ -245,7 +255,7 @@ is
          raise Checkpoint_Error;
       end if;
       Saved := To_Unbounded_String (Project_Tools.Files.Read_Raw_File (Checkpoint));
-      if not PGP.Open_Signed (Node, Address_Key, To_String (Saved), Text) then
+      if not Open_Checkpoint (Node, To_String (Saved), Text) then
          raise Checkpoint_Error;
       end if;
       Parse (Text, State);
@@ -286,7 +296,7 @@ is
       CryptoLib.Random.Initialize_Production (Random);
       Saved := To_Unbounded_String (PGP.Writer.Seal (Random, Node, Address_Key, Text));
       if not PGP.Open_Signed (Node, Address_Key, To_String (Saved), Checked) or else Checked /= Text
-        or else not Store_Checkpoint (Checkpoint, To_String (Saved))
+        or else not Store_Exclusive (Checkpoint, To_String (Saved))
       then
          raise Checkpoint_Error;
       end if;
@@ -294,52 +304,80 @@ is
 
    function Get_Block is new Read_Storage_Block (Exchange);
 
-   Prefetch : constant Boolean := Parallel and then not Resume
-     and then Ada.Environment_Variables.Value ("BACKUP_PROTON_PARALLEL_READS", "1") = "2";
-   Pending_Data, Pending_Error : Unbounded_String;
-   Pending_Status : SDK_Status := SDK_HTTP_Failed;
+   function Cache_Path (B : Reference) return String is
+     (Destination & ".proton-block-" & Hex_Text (To_String (B.Digest)));
+
+   Width : constant Positive := Worker_Count ("READS", Parallel);
+   type Slot is record
+      Index : Natural := 0;
+      URL, Token, Data, Error : Unbounded_String;
+      Status : SDK_Status := SDK_HTTP_Failed;
+   end record;
+   Pending : array (1 .. Width) of Slot;
 
    function Read_Content (Index : Positive; B : Reference) return SDK_Status is
       function Read_One (Renew : Boolean := False) return SDK_Status is
         (Get_Block (Item.Session, Resource, To_String (B.URL), To_String (B.Token), To_String (B.Digest),
                     Index, Matches_Revision'Access, Reply, Diagnostic, Renew));
-   begin
-      if not Prefetch then
-         return Read_One;
-      elsif Index mod 2 = 0 then
-         if Pending_Status = SDK_Provider_Missing then
+
+      procedure Fetch (N : Positive) is
+         S : Slot renames Pending (N);
+      begin
+         S.Status := Exchange (Storage, (others => <>), To_String (S.Token), S.Data, S.Error, To_String (S.URL));
+      exception
+         when others =>
+            S.Error := To_Unbounded_String ("Proton block download failed");
+            S.Status := SDK_HTTP_Failed;
+      end Fetch;
+
+      function Consume (N : Positive) return SDK_Status is
+         S : Slot renames Pending (N);
+      begin
+         S.Index := 0;
+         if S.Status = SDK_Provider_Missing then
             return Read_One (Renew => True);
          end if;
-         Reply := Pending_Data;
-         Diagnostic := Pending_Error;
-         return Pending_Status;
-      elsif Index = Blocks.Last_Index then
+         Reply := S.Data;
+         S.Data := Null_Unbounded_String;
+         Diagnostic := S.Error;
+         return S.Status;
+      end Consume;
+      Count : Natural := 0;
+   begin
+      if Width = 1 then
          return Read_One;
       end if;
-      --  Only the second storage GET runs concurrently. The enclosing block joins
-      --  the worker before any renewal, authentication or publication of its data.
-      declare
-         Next : constant Reference := Blocks.Element (Index + 1);
-         task Fetch_Next with Storage_Size => 8 * 1024 * 1024;
-         task body Fetch_Next is
-         begin
-            Pending_Status := Exchange (Storage, (others => <>), To_String (Next.Token),
-                                        Pending_Data, Pending_Error, To_String (Next.URL));
-         exception
-            when others =>
-               Pending_Error := To_Unbounded_String ("Proton block download failed");
-               Pending_Status := SDK_HTTP_Failed;
-         end Fetch_Next;
-      begin
-         return Read_One;
-      end;
+      for N in Pending'Range loop
+         if Pending (N).Index = Index then
+            return Consume (N);
+         end if;
+      end loop;
+      for I in Index .. Natural'Min (Blocks.Last_Index, Index + Width - 1) loop
+         exit when I > Index and then Resume and then not Hostkit.Fs.Entry_Is_Absent (Cache_Path (Blocks (I)));
+         Count := Count + 1;
+         Pending (Count) := (Index => I, URL => Blocks (I).URL, Token => Blocks (I).Token, others => <>);
+      end loop;
+      Run_Workers (Count, Fetch'Access);
+      return Consume (1);
    end Read_Content;
 
-   function Cache_Path (B : Reference) return String is
-     (Destination & ".proton-block-" & Hex_Text (To_String (B.Digest)));
+   --  Network and cached blocks must pass the same checks before any
+   --  plaintext reaches the destination, comparison or inspection callback.
+   function Process_Block (B : Reference; Data : String) return Boolean is
+      function Verified_Store (Plain : PGP.Octets) return Boolean is
+      begin
+         if Length (B.Enc_Signature) > 0
+           and then not PGP.Verify_Block_Signature
+             (Node, Signers (Manifest_Signer), Plain, To_String (B.Enc_Signature))
+         then
+            raise Rejected;
+         end if;
+         return Store (Plain);
+      end Verified_Store;
+   begin
+      return PGP.Read_Block (Content, Data, To_String (B.Digest), Verified_Store'Access);
+   end Process_Block;
 
-   --  Cached ciphertext is untrusted. Read_Block calls Store only after
-   --  checking the signed digest, the encrypted packet and the MDC.
    function Reuse (B : Reference) return Boolean is
       Path : constant String := Cache_Path (B);
       Input : File_Descriptor := Invalid_FD;
@@ -363,7 +401,7 @@ is
       end loop;
       Close (Input);
       Input := Invalid_FD;
-      return Count = 0 and then PGP.Read_Block (Content, To_String (Data), To_String (B.Digest), Store'Access);
+      return Count = 0 and then Process_Block (B, To_String (Data));
    exception
       when others =>
          if Input /= Invalid_FD then
@@ -495,12 +533,15 @@ begin
             Cleanup;
             return Result;
          end if;
-         if not PGP.Read_Block (Content, To_String (Reply), To_String (Blocks (I).Digest), Store'Access) then
+         if not Process_Block (Blocks (I), To_String (Reply)) then
             raise Rejected;
          end if;
          if Resume and then Cache (Blocks (I), To_String (Reply)) then
             Blocks (I).Cached := True;
          end if;
+      end if;
+      if not Compare then
+         Advance (Written, I, Blocks.Last_Index);
       end if;
    end loop;
    if Compare then

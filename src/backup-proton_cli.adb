@@ -1,3 +1,4 @@
+with Proton_Drive.Multipart;
 with Ada.Characters.Handling;
 with Ada.Directories;
 with Ada.Streams.Stream_IO;
@@ -47,13 +48,9 @@ package body Backup.Proton_CLI is
 
    --  One closed, independently encrypted SDK file per part. Only publish
    --  the completion record once every part has been accepted.
-   Part_Size : constant := 32 * 1024 * 1024;
-   Marker : constant String := "backup-parts-v1";
+   use Proton_Drive.Multipart;
    Reservation : constant String := "backup-upload-v1";
    function Digest (Path : String) return String renames Http_Client.Crypto.Digest_File_SHA256_Hex;
-
-   function Part_Name (Hash : String; Number : Positive) return String is
-     (Hash & "-" & Ada.Strings.Fixed.Trim (Number'Image, Ada.Strings.Both));
 
    procedure Copy_Part (Source, Target : IO.File_Type) is
       Buffer : Ada.Streams.Stream_Element_Array (1 .. 65_536);

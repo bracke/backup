@@ -1,5 +1,7 @@
 # Proton Drive Remote Backend
 
+Start with the [Proton operations guide](PROTON_OPERATIONS.md) for a first backup and restore, installation, settings, compatible options, troubleshooting and service removal. The [command reference](CLI_SURFACE.md#command-modes) lists the argument order for each mode.
+
 ## Check an account without the Proton Drive CLI
 
 These experimental commands run entirely in Ada. They can check account and key access, list folders under My Files, create folders, upload, sync, verify and download individual files and move files to Trash. **Live compatibility has not been verified.** Start with a disposable archive and keep a separately verified copy of your backups.
@@ -13,11 +15,17 @@ backup --proton-drive-login --unlock-native SESSION_FILE
 backup --proton-drive-login --list-native SESSION_FILE
 ```
 
-The first command asks for a new local passphrase twice, then the Proton password and a six-digit authenticator code if required. It supports Proton SRP versions 3 and 4. Hardware-key-only sign-in and interactive verification challenges are unsupported. The username is visible in the command line.
+The first command asks for a new local passphrase twice, then the Proton password and a six-digit authenticator code if required. It supports Proton SRP versions 3 and 4. If Proton requests human verification, the client offers email or SMS when available. Enter an email address or a phone number beginning with `+` and the country code. This requests a real message. Enter its numeric code to retry that login step once. The session file does not store the verification destination or code. If CAPTCHA is the only method and Proton supplies a verification URL on `https://verify.proton.me/`, open it and complete the challenge. The terminal accepts a verification token once with echo disabled. A browser flow that only returns the token to an embedded parent window cannot complete this manual handoff.
 
-The session file contains account identifiers and access and refresh tokens encrypted with ChaCha20-Poly1305 using a key derived by Argon2id. Keep the local passphrase separate from the Proton password. The file can be saved even if the subsequent My Files check fails. Refresh and logout use an adjacent `.lock` file and check that the encrypted session file has not changed before replacing or removing it. Keep the session in a private, writable directory with advisory lock support. The lock file can remain after the command exits.
+Hardware-key-only accounts can use an attached FIDO2 key through the optional system libfido2 library. Touch the key when prompted. A device requesting a PIN gets one PIN attempt. The client accepts only the Proton relying parties `proton.me` and `account.proton.me`. If both factors are enabled, it uses the authenticator code. The username is visible in the command line.
 
-The unlock command also prompts for the mailbox password. For single-password accounts use the account password. It checks the primary user and address keys, My Files share, root folder and signed folder lookup key using a restricted OpenPGP v4 profile with legacy Ed25519 and Curve25519 keys. It requires signed passphrases from the same address. Other key types, historical signers and unsupported packet formats can fail even with a correct password. Passwords and decrypted private keys are never written to the session file.
+The session file contains account identifiers, access and refresh tokens and any saved key list history. It is encrypted with ChaCha20-Poly1305 using a key derived by Argon2id. Keep the local passphrase separate from the Proton password. The file can be saved even if the subsequent My Files check fails. Refresh, pinned key lookups and logout use an adjacent `.lock` file and check that the encrypted session file has not changed before replacing or removing it. Keep the session in a private, writable directory with advisory lock support. The lock file can remain after the command exits.
+
+The unlock command also prompts for the mailbox password. For single-password accounts use the account password. It checks the primary user and address keys, My Files share, root folder and signed folder lookup key using a restricted OpenPGP profile. It supports v4 legacy Ed25519 and Curve25519 keys and v6 Ed25519 and X25519 keys. Both support AES-256 private key protection in CFB, GCM, OCB and EAX modes with iterated salted SHA-256 or SHA-512 string-to-key derivation. GCM, OCB and EAX also support Argon2id. For v6 keys the client verifies the direct key signature, any user ID certifications and the encryption subkey binding.
+
+To limit resource use when opening a private key, the client accepts up to 256 MiB of Argon2id memory, 8 passes and 16 lanes per packet. Memory multiplied by passes must not exceed 1 GiB. If a key exceeds these limits the client rejects it without reducing its parameters. These limits apply to OpenPGP keys only.
+
+It requires signed passphrases from the same address. For reads, the client can try active secondary user and address keys. This fallback applies to lists of at most eight user keys and 32 address keys respectively. Each user key needs its matching salt and must unlock with the mailbox password. The client only combines address keys whose tokens a single unlocked user key can decrypt and verify. Within the selected address, different active keys can decrypt the share and verify passphrases, names, folder lookup keys and revision manifests. Each supplied block signature must verify with the key that verified its revision manifest. The share decryption key signs local restore checkpoints. After rotation, a restore can resume if the previous signing key remains active on the same local address and its token verifies under the same user key. Pinning a share creator does not authorize that creator to sign local checkpoints. A pinned creator must sign the share passphrase and root node. Writes require the primary user key and an active primary address key. An older active key on that address can decrypt the share while the primary address key signs new content. When resuming an upload after address key rotation, the client verifies the checkpoint with active keys on that address. It uses the original signing key for the remaining blocks and manifest so the signatures stay consistent. If that key is inactive or its token fails verification, recovery stops and keeps the checkpoint. For iterated and salted SHA-256 or SHA-512 S2K, the private key reader accepts AES-128, AES-192 and AES-256 CFB protection. New keys continue to use AES-256. Inactive keys, signatures from other addresses and unsupported packet formats can fail even with a correct password. Passwords and decrypted private keys are never written to the session file.
 
 ### Unattended jobs without the CLI
 
@@ -28,6 +36,22 @@ export BACKUP_PROTON_SESSION_KEY_FILE="$HOME/.config/backup/session-key"
 export BACKUP_PROTON_MAILBOX_PASSWORD_FILE="$HOME/.config/backup/mailbox"
 backup --proton-drive-login --unlock-native "$HOME/.config/backup/session"
 ```
+
+### Desktop keyrings
+
+As an alternative to credential files, unset both file variables and set `BACKUP_PROTON_KEYRING_ACCOUNT` to a nonempty account label. Store the local passphrase under service `backup-proton-session` and the mailbox password under `backup-proton-mailbox`, both with that account label. Existing sessions can read these entries without a Proton CLI installation.
+
+On Linux use Secret Service with `/usr/bin/secret-tool`. The following commands prompt for the two secrets.
+
+```sh
+export BACKUP_PROTON_KEYRING_ACCOUNT=me
+secret-tool store --label="Backup session" account me service backup-proton-session
+secret-tool store --label="Backup mailbox" account me service backup-proton-mailbox
+```
+
+On macOS create two generic password entries in the login keychain with the same account and service names. Lookup uses `/usr/bin/security`. On Windows, add two generic credentials in Credential Manager. For account `me`, use targets `backup-proton-session/me` and `backup-proton-mailbox/me`. Store the passphrases as the corresponding passwords. The scheduler needs access to the unlocked keyring. Missing helpers, unresolved entries and mixing keyring and file settings cause an error.
+
+### Native remote configuration
 
 For standard backup commands, put the following in `remote.conf`, adjusting the absolute session path.
 
@@ -43,11 +67,19 @@ backup --remote-config remote.conf --restore-remote restore/nightly.zip
 backup --verify restore/nightly.zip
 ```
 
-Create the restore directory first. For a job use `remote_proton_drive_native_session_file`, `remote_resume=true` and either `upload_after=true` or `sync_after=true`. Pass both credential file variables to the scheduler. Do not mix the native session with provider descriptors or API overrides. Missing credentials stop the operation. Set `BACKUP_PROTON_PARALLEL_READS=2` to fetch pairs of blocks concurrently for verification and non-resuming downloads. Resumable downloads and uploads remain sequential.
+Create the restore directory first. For a job use `remote_proton_drive_native_session_file`, `remote_resume=true` and either `upload_after=true` or `sync_after=true`. Pass both credential file variables or the keyring account to the scheduler. Do not mix the native session with provider descriptors or API overrides. Missing credentials stop the operation.
+
+Set `BACKUP_PROTON_PARALLEL_READS` and `BACKUP_PROTON_PARALLEL_WRITES` independently from 1 to 8. Both default to 1. Resumable uploads verify already accepted blocks at their original offsets and resend gaps. Reservations, verification and manifest assembly stay ordered. Each additional worker needs memory for a stack and block buffers. Set `BACKUP_PROTON_KIB_PER_SECOND` to a whole number from 1 to 2097151 to pace aggregate storage traffic per process. Zero disables pacing.
 
 The standard workflow maintains `backup-remote-index-v1` for inventory and retention. Use one writer per dedicated folder. Retention moves managed files to Trash. Direct single-file commands and folder sync bypass inventory, so keep them in separate folders.
 
 ### Sync a directory
+
+The first applied scan binds history to the signed-in user, volume, My Files root and selected folder ID. Keep the `.pending.identity` file with the rest of the state. Reusing the session filename for a different account or recreating a bound folder under the same name stops sync. If the original folder is missing, check the account and restore the original folder before retrying.
+
+For older unbound history or an intentional account or folder change, stop watchers, preserve the old state and create a fresh private state directory. Preview both sides without deletion propagation, reconcile differences, then apply once to establish a new baseline. A preview alone does not write the binding.
+
+The state directory can contain plaintext recovery files. Interrupted downloads are set aside as `.incoming.retained` before retrying. Repeated recovery copies with the same name receive numbered suffixes such as `.1`. Verify the restored files before removing any copies.
 
 Use a separate existing private state directory on the same filesystem as the local directory. Run the preview first. The remote URL names a folder without a trailing slash.
 
@@ -56,22 +88,284 @@ mkdir -p -m 700 "$HOME/.local/state/backup-sync"
 backup --sync-tree --native "$HOME/.config/backup/session" --remote protondrive://my-files/Documents "$HOME/Documents" "$HOME/.local/state/backup-sync" --two-way --dry-run
 ```
 
-Remove `--dry-run` to apply changes. Omit `--two-way` for upload only. Add `--watch 300` instead of the preview flag to repeat in the foreground every five minutes. Intervals range from 10 to 86400 seconds. The loop exits on error or conflict. For a background process, adapt the [systemd user service](../share/examples/backup/proton-sync.service), copy it to `~/.config/systemd/user/`, then run `systemctl --user daemon-reload` and `systemctl --user enable --now proton-sync.service`.
+Remove `--dry-run` to apply changes. Omit `--two-way` for upload only. Add `--watch 300` instead of the preview flag to repeat in the foreground every five minutes. Intervals range from 10 to 86400 seconds. The loop exits on error or conflict unless `--queue-offline` defers a connection failure. For a background process on Linux, use the service setup below.
 
-Each scan hashes local files and checks Drive revision IDs. On first contact a file present on both sides must match. Two-way sync downloads remote changes only when the local copy is unchanged. Earlier local copies stay in the state directory as plaintext `.previous-*` files. Budget space for them. Sync never propagates deletions. Missing previously paired files and divergent edits produce conflicts. Save both versions, make the two copies identical and rerun. Keep the state directory between runs.
+Use `--remote-resume` for signed upload and download checkpoints during tree sync. Leave upload sidecars beside source files and keep the state directory for partial downloads. A changed source, path or revision can invalidate a checkpoint. Review the conflict before retrying.
 
-Use nonempty regular files and ordinary folders. Links, special files and unsupported names stop sync. Names containing `.proton-` and the backup inventory are reserved. Preview can read remote file contents and refresh the session.
+`--queue-offline` enables resume and records a pending scan when a connection failure interrupts listing or a transfer. A single run exits with a failure status. With `--watch`, the next interval retries. The private state directory stores a per-tree scan marker plus a queue of upload, download and verification fingerprints after both sides have been listed. On reconnect, matching entries run first. If a transfer failed after a complete listing, the client can save up to 2 MiB of listing data encrypted using the session passphrase, Argon2id and ChaCha20-Poly1305. The encrypted data is bound to the local tree, session path and remote folder. After a restart, the client checks the volume and event cursor before reusing this listing. Changed events, an incomplete listing, an unreadable cache or missing session credentials force a new listing. When space permits, the encrypted listing also stores local directory entries and digests. The client checks local file metadata after restart and rehashes files that could be transferred. It checks revision guards on each transfer. The queue contains no plaintext paths or credentials and never replays deletions. Other failures and conflicts still stop the pass. Run `backup --sync-status STATE_DIR` to see the last recorded result. Use `--notify` for desktop notifications via notify-send or macOS osascript.
+
+Use `--sync-ignore FILE` with an ordinary file outside the local tree, up to 1 MiB. The same backup ignore patterns apply to relative paths on both sides. For example, the following skips a directory and excludes temporary files except one.
+
+```text
+cache/
+*.tmp
+!keep.tmp
+```
+
+Excluded directories prune their descendants. Invalid rules stop the pass. With active filters, sync skips whole-folder moves and empty-folder removal. Preview filter changes before propagating deletions.
+
+The watcher checks native notifications once per second. By default it watches up to 512 local directories. Set `BACKUP_PROTON_WATCH_LIMIT` to an integer from 0 to 65536 to adjust the cap. Zero selects timer-based local scans. Choose a value below the available operating system handle limit. Directories without a native watch are checked on the next scan. During waits longer than 30 seconds it also checks the Drive volume event cursor every 30 seconds. An unchanged cursor on the same volume allows the watcher to reuse the previous listing in memory for up to nine passes. The watcher follows up to 64 event pages and collects up to 16,384 changes. It combines overlapping paths before refreshing up to 256 known subtrees, including both sides of moves. All subtree requests must succeed. After uploading a file or creating a folder the watcher refreshes its parent on the next pass, even if the event cursor has not advanced. For a change directly under the sync root it lists the immediate children and scans new folders. It reuses existing descendants only if their top-level folder names and IDs still match. A missing or replaced folder, creation of the sync root itself, larger batches, unknown or root event parents, refresh requests, repeated page cursors and polling failures force a new listing. Rename detection, deletion propagation and conflict preferences always use fresh listings.
+
+Incremental passes reuse directory entries when the filesystem identity and change metadata match. Each known child is checked again. A previously paired file can skip hashing only if its identity, metadata, saved digest and remote revision still match. Changes to ignore rules invalidate the local index. Periodic full scans enumerate and hash the tree again. A filesystem that reports coarse or delayed change times may delay detection until that full scan.
+
+### Background service and dashboard
+
+Sign in once, set the credential environment variables and create a private state directory. Use an installed executable at a stable path. Run the interactive preview first.
+
+```sh
+backup --sync-service preview
+backup --sync-service setup
+backup --sync-service start
+backup --sync-service status
+backup --sync-dashboard "$HOME/.local/state/backup-sync"
+```
+
+The wizard asks for the session, local folder, state folder, remote folder and sync direction. The default is upload only with offline queueing enabled. Add `--advanced` after `preview`, `preview-macos`, `preview-windows` or `setup` to choose offline queueing, rename detection, deletion propagation, resumable transfers, notifications, an ignore file and conflict handling. Use the same options for preview and setup. Deletion propagation, `keep-both` and `prefer-remote` require two-way sync. On Linux, setup installs and enables `backup-proton-sync.service` in the systemd user directory. It refuses to overwrite an existing unit. It records file paths or the keyring account in the unit and never asks for a password. Use `stop`, `restart`, `disable` or `enable` with `--sync-service` to control it. The [manual unit example](../share/examples/backup/proton-sync.service) is an alternative. The dashboard refreshes every two seconds in a terminal. During a transfer it shows processed blocks, bytes and average KiB/s, including reused bytes. Press P to pause or continue, R to refresh or Q to quit. Redirected output prints one snapshot.
+
+You can also use `backup --sync-pause STATE_DIR` and `backup --sync-resume STATE_DIR`. The pause request persists in the state directory. A watcher waits at the next file or block boundary while holding the sync lock. A single pass stops at a file boundary and can be rerun after resuming. Pausing does not cancel requests already in flight.
+
+On macOS, setup installs and loads `~/Library/LaunchAgents/local.backup.proton-sync.plist`. Loading the agent starts sync. On Windows, set the credential variables for the user account before setup. Setup registers the interactive logon task `Backup Proton Sync`. Run `--sync-service start` to launch it immediately. Use `preview-macos` or `preview-windows` to inspect the generated configuration. Windows preview reads USERDOMAIN and USERNAME. No platform setup overwrites an existing configuration file.
+
+For manual macOS installation, adapt the paths and keyring account in the [launch agent](../share/examples/backup/proton-sync.plist) and place it in `~/Library/LaunchAgents` before your next login. For Windows, set the keyring account or both credential paths as user environment variables, create the private state directory and review the [scheduled task example](../share/examples/backup/proton-sync.ps1) before running it once as the session owner. Both examples start two-way sync at login. Test the command manually first.
+
+### Desktop controls
+
+These optional controllers display the last recorded result and let you pause or resume an existing watcher. Use the same state directory as the watcher. Exiting a controller leaves sync running. The last result alone cannot confirm that a watcher is still running.
+
+On Linux, the [GTK dashboard](../share/examples/backup/proton-desktop.py) requires Python 3, PyGObject and GTK 3. The tray menu also needs the Ayatana AppIndicator 3 bindings and a compatible desktop panel. Without them the window still works. Run this from the source directory.
+
+```sh
+/usr/bin/python3 share/examples/backup/proton-desktop.py --program "$PWD/bin/backup" "$HOME/.local/state/backup-sync"
+```
+
+On macOS and Windows the same script opens a settings window using Python 3 with Tk. Run it separately from the menu-bar or tray controller. Linux users can select this window with `--tk`. On Windows use a private state folder with access restricted to your account. The settings file inherits the folder's permissions.
+
+```sh
+python3 share/examples/backup/proton-desktop.py --program "$PWD/bin/backup" "$HOME/.local/state/backup-sync"
+```
+
+```powershell
+py -3 .\share\examples\backup\proton-desktop.py --program "C:\Tools\backup.exe" "$env:LOCALAPPDATA\backup\sync-state"
+```
+
+Both windows configure single sync runs. Select an existing encrypted session, a local directory, a folder relative to My Files and optionally an ignore file. Choose a direction and conflict policy. Configure the keyring or both credential files in the launch environment. **Save settings** stores paths and options in `sync-desktop.json` in the private state directory. It leaves the background service configuration unchanged.
+
+For persistent setup, choose **Preview service** and review the generated systemd unit, launch agent or scheduled task. **Install service** checks the preview again and asks for confirmation. The service checks every five minutes and uses the paths, direction, ignore file, options and conflict policy shown in the window. Select **Queue offline** to enable queueing. Before allowing deletion propagation, check that the source folder will be mounted when the service starts. Service setup refuses unsupported options and existing configurations. macOS starts syncing on installation. On Linux and Windows run `backup --sync-service start` to start immediately.
+
+Choose **Preview** to check both sides. A successful preview enables **Sync once** until an option changes. The confirmation runs the comparison again. Check the local mount before enabling deletion propagation. Leave the dashboard open until the run finishes. Avoid running a second watcher against the same state directory.
+
+On macOS, compile the [menu-bar controller](../share/examples/backup/proton-menu.swift) with the Swift compiler and run it in the interactive desktop session.
+
+```sh
+swiftc share/examples/backup/proton-menu.swift -o proton-menu
+./proton-menu "$PWD/bin/backup" "$HOME/.local/state/backup-sync"
+```
+
+For a Windows notification area icon, run the optional [tray controller](../share/examples/backup/proton-tray.ps1) in the interactive desktop session. Pass the same private state directory as the watcher.
+
+```powershell
+powershell.exe -STA -NoProfile -File .\proton-tray.ps1 -Program "C:\Tools\backup.exe" -State "$env:LOCALAPPDATA\backup\sync-state"
+```
+
+Double-click the icon for the last recorded result. Right-click to pause, resume or exit the controller. Closing the controller leaves the watcher running. The controller checks status every 15 seconds and issues its own notifications. Use `-Quiet` to suppress them. The last result does not indicate whether the scheduled task is still running.
+
+### Container deployment on Linux
+
+Build the Linux executable with `alr build`. The [Compose example](../share/examples/backup/proton-sync.compose.yaml) runs the matching host architecture in an Ubuntu 24.04 image. Create separate directories for the session and credentials. Put the encrypted session in `session/session` and the two private credential files in `credentials/session-key` and `credentials/mailbox`. Keep the session directory writable for token rotation. Under the sync root create sibling directories `data` and `state` on one filesystem so local moves remain atomic. Give the state directory mode 0700. Use a disposable folder for the first run. The default command runs two-way sync with My Files/Documents and leaves deletion propagation off.
+
+```sh
+export SYNC_UID="$(id -u)" SYNC_GID="$(id -g)"
+export SYNC_ROOT="$HOME/proton-sync"
+export SYNC_SESSION="$HOME/.config/backup/session"
+export SYNC_CREDENTIALS="$HOME/.config/backup/credentials"
+docker compose -f share/examples/backup/proton-sync.compose.yaml up --build
+```
+
+### Conflict and deletion options
+
+By default, divergent edits and missing previously paired files cause conflicts. Save both copies, make the contents identical and rerun. Keep the state directory between runs. To change the behavior add these options before `--dry-run` or `--watch`.
+
+| Option | Effect |
+| --- | --- |
+| `--detect-renames` | Matches an unchanged local file by SHA-256 or a remote file by revision ID. Only unique matches with a free destination qualify. After a paired scan, an unchanged folder can move as a unit between existing paired parents using the local filesystem identity and the Drive link ID. Other changes fall back to file reconciliation. |
+| `--keep-both` | With `--two-way`, install the remote revision at the original path and preserve the local bytes beside it with a `.proton-conflict-` suffix and a digest prefix. This reserved copy stays local. A collision stops resolution. |
+| `--ask-conflicts` | With `--two-way`, choose local, remote, both or skip for each content conflict during one interactive pass. Preview reports the conflicts without prompting. |
+| `--prefer-local` | On a content conflict, publish the local copy as a guarded revision. |
+| `--prefer-remote` | With `--two-way`, use the remote revision on a content conflict. The old local copy remains in the state directory. |
+| `--propagate-deletes` | With `--two-way`, move unchanged remote counterparts to Trash and preserve unchanged local counterparts in the state directory. Changed counterparts cause conflicts. Previously paired folders are removed from the bottom up after reconciling unchanged children. New or changed descendants stop automatic folder removal. Remote removal checks the folder ID and rechecks that it has no children. Local directory removal is nonrecursive. |
+
+**Preview deletion rules first.** A disconnected local mount can look like missing files. The remote root must exist for deletion propagation. Proton accepts a link ID for Trash, so another writer can still change a file or add a child between the final check and the Trash request. Avoid concurrent writers. Previous and removed local files are stored as plaintext under hashed names with `.previous-*` or `.deleted-*` suffixes. Budget space for them.
+
+Folder sync supports empty files using a signed zero-block manifest. Use regular files and ordinary folders. Links, special files and unsupported names stop sync by default. With `--skip-special`, sync skips local symbolic links and special files and ignores remote entries at and below those paths. It never follows or recreates the links. This option requires a full local scan and cannot be combined with `--propagate-deletes` or `--detect-renames`. Unsupported ordinary names still stop sync. Names containing `.proton-` and the backup inventory are reserved. Preview can read remote file contents and refresh the session.
+
+### Discover and use file and folder shares
+
+```sh
+backup --proton-drive-login --shares-native SESSION_FILE
+backup --proton-drive-login --restore-shared-file-native SESSION_FILE SHARE_ID restored.txt
+backup --proton-drive-login --list-share-native SESSION_FILE SHARE_ID
+backup --proton-drive-login --list-share-native SESSION_FILE SHARE_ID subfolder
+backup --proton-drive-login --restore-share-native SESSION_FILE SHARE_ID subfolder/file.txt restored.txt
+backup --proton-drive-login --upload-share-native SESSION_FILE SHARE_ID subfolder/new.zip local.zip
+backup --proton-drive-login --sync-share-native SESSION_FILE SHARE_ID subfolder/new.zip local.zip --dry-run
+backup --proton-drive-login --sync-share-native SESSION_FILE SHARE_ID subfolder/new.zip local.zip --if-revision ID
+```
+
+Discovery prints the share ID and volume ID on each line. Use the first ID for browsing and transfers. A listed share may be inaccessible. For a file shared directly, use `--restore-shared-file-native` with the share ID and output path. For a folder share, use `--restore-share-native` with a relative path inside the share. Both check the share and root link IDs. By default the membership address must verify the signatures. Shared uploads create new files and missing parents. To update an existing shared file, preview and pass its revision ID to `--sync-share-native`. Use `--if-missing` to require a new file under an existing parent. Shared uploads, downloads and guarded updates accept a final `--remote-resume`. Shared downloads use an explicit output file and require a new destination.
+
+### Work with a share signed by another address
+
+For a share with an external creator, append `--signer EMAIL PUBLIC_KEY.asc` to the listing, restore, upload or guarded sync command. Put it after `--remote-resume` if used.
+
+```sh
+backup --proton-drive-login --list-share-native SESSION_FILE SHARE_ID --signer owner@example.com owner.asc
+backup --proton-drive-login --restore-share-native SESSION_FILE SHARE_ID docs/a.txt restored.txt --remote-resume --signer owner@example.com owner.asc
+backup --proton-drive-login --restore-shared-file-native SESSION_FILE SHARE_ID restored.txt --signer owner@example.com owner.asc
+backup --proton-drive-login --upload-share-native SESSION_FILE SHARE_ID docs/new.zip local.zip --signer owner@example.com owner.asc
+backup --proton-drive-login --sync-share-native SESSION_FILE SHARE_ID docs/new.zip local.zip --dry-run --signer owner@example.com owner.asc
+```
+
+### Trust additional contributors
+
+Append `--contributor EMAIL KEY.asc` once for each additional signer on a shared file or folder. Place these options after the creator’s `--signer` option, if used. Verify each certificate fingerprint separately with its owner before use.
+
+```sh
+backup --proton-drive-login --restore-share-native SESSION_FILE SHARE_ID docs/a.txt restored.txt \
+  --signer owner@example.com owner.asc --contributor editor@example.com editor.asc
+```
+
+You can specify up to 16 distinct contributor addresses per command. Leave out the creator and your local membership address. The pins apply to this invocation only. Supply them again when resuming. They allow verification of existing signatures and grant no remote permissions. A contributor cannot sign the share root or a local checkpoint.
+
+### Find and verify a sharing key
+
+Use an existing native session to look up a Proton address. This sends the address to Proton. It requires the session passphrase and can refresh the session. It does not need your mailbox password.
+
+```sh
+backup --proton-drive-login --lookup-key-native SESSION_FILE EMAIL
+```
+
+Each row gives a full primary fingerprint and one of `signing`, `signing+encryption` or `verification-only`. Only `signing+encryption` supports sending invitations. You can use a `verification-only` v6 certificate to verify a share owner's signatures or an incoming invitation. The local account needs a supported private key pair to decrypt messages and sign invitations. The client considers active, trusted address keys from Proton's internal directory and verifies their OpenPGP certificates locally. It ignores unverified and catch-all results.
+
+Online lookup requires a signed address key list. The client verifies its detached signature with an active address key and compares every entry with the returned certificates. It checks primary and subkey SHA-256 fingerprints, the primary fingerprint, key flags and primary status. When you specify a fingerprint, that key must also verify the list signature. A local certificate checked independently with the owner remains usable if lookup fails.
+
+For v6 certificates, the client verifies the Ed25519 direct key signature, the signed mailbox identity and the binding of any X25519 subkey. A v6-only list requires an Ed25519/SHA-512 signature by an active v6 address key.
+
+Mixed lists require a valid v4 signature. If a v6 co-signature is present, the client verifies it too. The two signatures can appear in either order. To export a v6 key from a mixed list, that key must co-sign the list. The v4 signature supplies the timestamp for mixed lists.
+
+A first lookup alone cannot establish that the directory returned the latest list. To require a key transparency check during native certificate lookup, set both `BACKUP_PROTON_KT_EPOCH` (positive decimal epoch ID) and `BACKUP_PROTON_KT_TREE_HASH` (64 hexadecimal digits) from a trusted independent source. The client uses libsodium to verify Proton's address proof and checks the signed list's inclusion and the next revision's absence at that epoch before updating local history or exporting a certificate. An incomplete pin, missing library or failed proof stops the lookup.
+
+This verifies a snapshot. You must authenticate the root and keep the pin current. The client does not automatically validate epoch certificates, certificate transparency logs or consistency between epochs.
+
+**Compare the full fingerprint with the owner over an independent channel.** Use the confirmed fingerprint without spaces for `HEX`. Certificate export accepts 40 hexadecimal digits for v4 or 64 for v6. For `--signer EMAIL`, supply either a v4 or v6 fingerprint or certificate file. For `--recipient EMAIL`, either version works if the certificate has a supported encryption subkey.
+
+```sh
+backup --proton-drive-login --lookup-key-native SESSION_FILE EMAIL --fingerprint HEX owner.asc
+backup --proton-drive-login --list-share-native SESSION_FILE SHARE_ID --signer EMAIL --fingerprint HEX
+```
+
+For a v6 signer, the reader supports Ed25519/SHA-512 detached signatures and a single v6 one-pass signature on encrypted metadata. It checks that the one-pass fingerprint and salt match the signer and the final signature. The writer creates salted v6 signatures for unlocked v6 address keys. For new messages, the writer selects the first supported AES-256 mode when a v6 recipient’s verified direct key signature lists one and its feature flags allow version 2 packets. For other keys it uses version 3 session packets with version 1 integrity-protected messages.
+
+The client reads and writes [version 2 integrity-protected messages](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.13.2) with AES-256 in GCM, OCB or EAX mode and a version 6 X25519 session packet addressed to the full encryption subkey fingerprint. This covers tokens, signed metadata and file blocks. Each block passes all chunk checks and the final length check before the client writes any of its plaintext. The existing message and block size limits still apply. File revisions keep the existing content key’s packet version. The writer uses a fresh salt for each version 2 packet and authenticates chunks of up to 64 KiB. OCB and EAX use local implementations over CryptoLib AES. These modes have offline interoperability tests and have not undergone independent security review.
+
+The reader accepts [anonymous recipients](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.1.8) with an all-zero version 3 key ID or an omitted version 6 fingerprint. For armored messages, including share passphrases, it accepts up to 32 supported session packets of the same version. A matching named recipient takes precedence. Duplicate matches or a failed unwrap of that named packet stop processing. If there is no named match, the reader tries anonymous packets using the supplied private key. The encrypted message and any required signatures must still verify.
+
+Standalone content keys and signed invitation packets each contain a single session packet. The writer continues to identify the recipient explicitly.
+
+The reader accepts [partial body lengths](https://www.rfc-editor.org/rfc/rfc9580.html#section-4.2.1.4) on encrypted, compressed and literal data packets. The first fragment must contain at least 512 bytes. A final definite length is required and can be zero. The reader checks the original block hash before joining fragments in memory. The usual block and metadata limits apply. Version 2 encrypted messages and v6 public certificates can end with one optional padding packet. The writer uses definite lengths and omits padding.
+
+New files and folders inherit the parent folder’s encryption profile. If the parent has a v6 key that advertises AES-256 with GCM, OCB or EAX in its verified direct key signature and allows version 2 packets, the client generates a v6 Ed25519 signing key and an X25519 encryption subkey. It protects each secret with the selected mode using a separate salt and nonce. The parent encrypts the new node’s random passphrase and the uploader signs it. Other parents retain v4 generation. An account upgrade alone does not migrate existing folders or revisions.
+
+The uploader reads [compression preferences](https://www.rfc-editor.org/rfc/rfc9580.html#section-12.3.1) from the verified v6 direct key signature or the signed user IDs of a v4 private key. It uses the first supported choice among uncompressed, ZIP (raw DEFLATE), ZLIB and BZip2. For v4, every user ID between the primary key and encryption subkey must have a valid self-certification with the same supported choice. Missing, invalid or conflicting preferences leave uploads uncompressed and do not prevent legacy restores. New v4 and v6 nodes inherit the selected preference and sign it with their own key. The uploader also keeps a block uncompressed if the compressed packet including its header would be as large or larger. File signatures and block sizes refer to the original bytes. Before uploading, the client decrypts each block and compares it with those bytes. Tokens, metadata and block signatures remain uncompressed.
+
+The direct form looks up the key again each time. If the confirmed fingerprint disappears, the operation stops. Verify a replacement with the owner before changing the fingerprint. The export command never overwrites a file. No lookup automatically updates a saved certificate.
+
+#### Detecting older key lists
+
+After a successful fingerprint check, the client records the signed time and SHA-256 digest of the list under a hash of the address in the encrypted session. Later lookups with that session reject older lists and different contents signed in the same second. Listing candidates without a fingerprint checks existing history and leaves it unchanged.
+
+The client saves history before exporting or using the key. If another process changed the session, retry with the current file. If the list conflicts with saved history, confirm the current key with the owner before proceeding. History covers up to 128 addresses per session. At capacity, use an independently verified local certificate for any additional address. The client keeps all existing records.
+
+Older session files begin with empty history. A new login starts a separate history, and restoring an older session file also restores its older records. Local certificate files bypass directory lookup and these history checks.
+
+To check a local certificate offline without a session or the Proton CLI, run the following command.
+
+```sh
+backup --proton-drive-login --check-key-native EMAIL PUBLIC_KEY.asc
+```
+
+The command checks the signed email binding and reports whether the certificate has an encryption subkey suitable for invitations. A self-signature alone cannot establish who owns the mailbox. Local files do not reflect newer revocations. Ask the owner for a current export or look up the confirmed fingerprint again.
+
+Use an ASCII-armored OpenPGP certificate up to 64 KiB with one legacy Ed25519 primary for v4 or one Ed25519 primary for v6. The supplied email must exactly match a signed user ID or the address in a final `<email>` field. Bare primary keys are no longer accepted. The client verifies one self-signature per user ID and checks the signed binding of one optional encryption subkey (Curve25519 for v4 or X25519 for v6). It checks signed key and signature lifetimes, honors key usage flags when present and rejects revocation packets, extra signatures, unsupported packet layouts and private keys. A certificate with expired or unsupported components can fail even if another user ID is current.
+
+The expected creator and root signer must match the supplied email. The pinned key verifies the share passphrase and root node. For each child name, node and active revision, the client checks the declared signer against the creator, your membership address or an explicitly trusted contributor. It verifies the signature using only the keys for that address. Uploads require editor access. New folders, files and revisions use your local signing address. Use the same pin when resuming an upload.
+
+### Manage existing access
+
+```sh
+backup --proton-drive-login --share-access-native SESSION_FILE SHARE_ID members
+backup --proton-drive-login --share-access-native SESSION_FILE SHARE_ID invitations
+backup --proton-drive-login --share-access-native SESSION_FILE SHARE_ID external-invitations
+```
+
+Each row shows the ID, role and email. Append the ID from that group and one action to change access immediately. Use `viewer` or `editor` to change a role, `revoke` to remove access or cancel a pending invitation, and `resend` to request another invitation email. Resending works only for pending invitations. These operations use the authenticated session without unlocking file contents.
+
+Only existing viewers and editors can be changed. The command checks the ID first and reads the list again after a role change or revocation. If confirmation fails, list the group again before retrying. Proton determines which changes your account may make.
+
+To invite a Proton account to an existing share you own, use the recipient's independently verified public key. The certificate must have one encryption subkey with a valid binding signature. The client supports Curve25519 for v4 and X25519 for v6. Verify the email address, fingerprint and key validity with the recipient first. The command prompts for your mailbox password and sends the invitation immediately. Replace `viewer` with `editor` to grant write access.
+
+```sh
+backup --proton-drive-login --invite-native SESSION_FILE SHARE_ID viewer --recipient EMAIL PUBLIC_KEY.asc
+```
+
+To look up a confirmed fingerprint instead, replace `PUBLIC_KEY.asc` with `--fingerprint HEX`. Choose just one form to avoid sending duplicate invitations. For a v6 recipient the client encrypts the share session key using [OpenPGP X25519](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.1.6). This does not change the existing share ciphertext. For a version 2 share, the recipient must advertise support for the exact AES-256 mode used by the existing message or the invitation fails.
+
+If the reply is lost, check `--share-access-native SESSION_FILE SHARE_ID invitations` before retrying. Use the separate commands below to create a share or invite an external address.
+
+### Create a share and manage access
+
+```sh
+backup --proton-drive-login --create-share-native SESSION_FILE PATH
+backup --proton-drive-login --invite-external-native SESSION_FILE SHARE_ID viewer EMAIL
+backup --proton-drive-login --public-link-native SESSION_FILE SHARE_ID viewer never --password
+backup --proton-drive-login --public-link-native SESSION_FILE SHARE_ID editor UNIX_TIME --update LINK_ID
+```
+
+The first command creates a share for an existing file or folder in My Files and returns the verified share ID. The second sends an actual external invitation. Both invitation and public link commands accept `viewer` or `editor`.
+
+For public links, specify a future expiration in Unix seconds or `never`. The client checks the stored link after the write and prints the URL including its secret fragment. Keep terminal output private. With `--password`, enter and confirm a separate password of up to 60 bytes at the hidden prompt. Send it separately to recipients. An update preserves the existing password unless you add `--password` to replace it or `--clear-password` to remove it. Only the original creator can update the link. Inspect the share before retrying any operation after a lost response.
+
+### Incoming invitations and public links
+
+```sh
+backup --proton-drive-login --inbox-native SESSION_FILE
+backup --proton-drive-login --share-access-native SESSION_FILE SHARE_ID links
+```
+
+The inbox lists the share ID, invitation ID and target type for pending files and folders. To decline one immediately, use `backup --proton-drive-login --decline-native SESSION_FILE SHARE_ID INVITATION_ID`. The client checks both IDs across all pages before sending the rejection.
+
+To accept, use the inviter's independently verified public key and email. The client checks the pending invitation against your account, verifies the inviter's signature and signs the membership request with your unlocked address key. Acceptance changes membership immediately.
+
+```sh
+backup --proton-drive-login --accept-native SESSION_FILE SHARE_ID INVITATION_ID --signer EMAIL PUBLIC_KEY.asc
+```
+
+Check the inbox and share list before retrying if confirmation fails.
+
+The links command shows the link ID, role and creator email. It omits passwords, tokens and URLs. To revoke an existing viewer or editor link, append `LINK_ID revoke` to the links command. This disables access for everyone using that link. Both operations reread the list to check removal. If verification fails, inspect the list before retrying.
 
 ### Rename, move and recover
 
 ```sh
+backup --proton-drive-login --move-folder-native SESSION_FILE old-docs docs
 backup --proton-drive-login --move-native SESSION_FILE docs/old.zip docs/new.zip
 backup --proton-drive-login --move-native SESSION_FILE docs/new.zip archive/new.zip
 backup --proton-drive-login --trash-native SESSION_FILE archive/new.zip
+backup --proton-drive-login --list-trash-native SESSION_FILE
+backup --proton-drive-login --list-trash-names-native SESSION_FILE
 backup --proton-drive-login --untrash-native SESSION_FILE LINK_ID
 ```
 
-Give paths relative to My Files. The destination parent must exist and the destination name must be free. Save the link ID printed by the Trash command for recovery. Moving files manually can invalidate a backup inventory or sync history.
+Give paths relative to My Files. The destination parent must exist and the destination name must be free. Save the link ID printed by the Trash command for recovery. Trash listing shows link IDs for My Files. The optional names command fetches each link and its ancestors. Entries whose signed names cannot be verified retain only the ID. To permanently delete a specific item, use `backup --proton-drive-login --delete-trash-native SESSION_FILE LINK_ID --permanent`. This is irreversible. The client checks membership in My Files Trash before submitting the ID. Moving files manually can invalidate a backup inventory or sync history.
 
 ### Session expiry during a transfer
 
@@ -161,9 +455,9 @@ backup --proton-drive-login --mkdir-native SESSION_FILE --parents "backups/month
 
 This checks the entire path before creating folders. Use up to 64 names separated by `/`, without a leading or trailing slash, empty components, `.` or `..`. The client verifies existing folders and reads back each new folder before proceeding. Repeating the command succeeds when the path already exists. A file in the way or a failed verification stops the operation. Earlier folders remain in place, so you can retry the same command after resolving the problem.
 
-With input paths such as `Documents`, the command creates and verifies a new local ZIP before signing in and uploading. It refuses to overwrite a local archive. Omit the inputs to upload an existing archive. Keep the local ZIP and session file outside the source tree. By default, uploads require a new remote filename. Native uploads do not maintain the CLI adapter's remote inventory. Uploads require a nonempty regular file of at most 256 GiB.
+With input paths such as `Documents`, the command creates and verifies a new local ZIP before signing in and uploading. It refuses to overwrite a local archive. Omit the inputs to upload an existing archive. Keep the local ZIP and session file outside the source tree. By default, uploads require a new remote filename. Native uploads do not maintain the CLI adapter's remote inventory. Uploads require a nonempty regular file of at most 2 TiB.
 
-For a new file, the writer creates fresh OpenPGP keys, encrypts the name and passphrase, and creates a draft. For every upload it checks the returned content key packet and decrypts each block locally before sending it. Files up to and including 4 GiB keep the original 256 KiB blocks so existing checkpoints remain usable. Larger files use 4 MiB blocks. The larger layout allows up to 65,536 blocks. After signing and committing the manifest, it reads the encrypted blocks back and checks their SHA-256 digests. Allow for the extra download traffic.
+For a new file, the writer creates fresh OpenPGP keys, encrypts the name and passphrase, and creates a draft. For every upload it checks the returned content key packet, decrypts each block locally and verifies its encrypted detached signature against the original bytes before sending it. Files up to and including 4 GiB keep the original 256 KiB blocks so existing checkpoints remain usable. Larger files use 4 MiB blocks. The larger layout allows up to 524,288 blocks. After signing and committing the manifest, it reads the encrypted blocks back and checks their SHA-256 digests and any returned block signatures. Draft recovery checks supplied signatures before reusing blocks. Allow for the extra download traffic.
 
 ### Read the transfer result
 
@@ -323,7 +617,7 @@ backup --restore-remote --native SESSION_FILE --remote protondrive://my-files/ba
 backup --verify restored.zip
 ```
 
-The download prompts for the session passphrase and mailbox password. It resolves signed names, checks the node's signature on the file key and verifies the selected revision's signed manifest, including thumbnail hashes. Only a per-block token goes to storage. Native downloads accept HTTPS hosts named `storage.proton.me` or ending in `-storage.proton.me`. If storage rejects a token, the downloader fetches a replacement once and checks that the revision, index and signed digest still match. Each encrypted block must match its SHA-256 digest and pass the OpenPGP integrity check. The program writes to an owner-only `.proton-part` file beside the destination and publishes it without replacing an existing file. Before publishing, the client checks that the temporary path still identifies the file it opened and has the expected size. If that path was replaced, the restore stops and leaves the replacement alone. An interrupted process can leave the temporary file containing plaintext. Keep the directory private because path checks and renames are separate operations. Without `--remote-resume`, an existing part file blocks the download.
+The download prompts for the session passphrase and mailbox password. It resolves signed names, checks the node's signature on the file key and verifies the selected revision's signed manifest, including thumbnail hashes. Only a per-block token goes to storage. Native downloads accept HTTPS hosts named `storage.proton.me` or ending in `-storage.proton.me`. If storage rejects a token, the downloader fetches a replacement once and checks that the revision, index and signed digest still match. Each encrypted block must match its SHA-256 digest and pass the OpenPGP integrity check. When a block includes `EncSignature`, the file key decrypts it and the trusted manifest signer must verify the signature over the original file bytes. A supplied `SignatureEmail` must match the expected signer. An empty, malformed or invalid signature stops the transfer. Responses that omit `EncSignature` still require the signed manifest and block integrity checks. The same rules apply to cached blocks and file comparisons. The program writes to an owner-only `.proton-part` file beside the destination and publishes it without replacing an existing file. Before publishing, the client checks that the temporary path still identifies the file it opened and has the expected size. If that path was replaced, the restore stops and leaves the replacement alone. An interrupted process can leave the temporary file containing plaintext. Keep the directory private because path checks and renames are separate operations. Without `--remote-resume`, an existing part file blocks the download.
 
 ### Resume a specific download
 
@@ -354,7 +648,20 @@ Each cached block must pass the current signed hash and OpenPGP checks before re
 
 Every native restore takes an exclusive lock on the adjacent `.proton-part.lock` file. Keep the output in a private, writable directory on a filesystem that supports advisory locks. The lock file can remain after the command exits. If a previous attempt left a `.proton-part` file, the retry tries numbered names from `.proton-part.1` through `.proton-part.32`. It never uses the contents of a previous plaintext file. After a successful restore, check for leftover part files that may contain plaintext. Remove only files you recognize after all transfers have stopped.
 
-This mode supports a single file in the user's own My Files tree, up to 64 path components. The reader accepts uncompressed binary OpenPGP literal packets inside AES-256 SEIPD v1 blocks of up to 4 MiB of file data each, with up to 65,536 total manifest entries. It rejects unsupported formats, missing signatures and other signers. Archives split by the CLI adapter require that adapter for reassembly. A valid Drive signature does not establish that the ZIP itself is usable. Check the downloaded archive with `--verify`.
+This mode supports a single file in the user's own My Files tree, up to 64 path components. The reader accepts binary OpenPGP literal packets in AES-256 SEIPD v1 and v2 blocks. Each block can contain up to 4 MiB of file data, with up to 524,288 total manifest entries. The reader checks block integrity before expanding a single [OpenPGP compressed packet](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.6) using ZIP (raw DEFLATE), ZLIB or BZip2. Tokens and signed metadata also support one compression layer, with a 4,096-byte limit on the expanded packet sequence. Nested compression is rejected. It rejects unsupported formats, missing signatures and other signers. A valid Drive signature does not establish that the ZIP itself is usable. Check the downloaded archive with `--verify`.
+
+### Restore a split archive without installing the Proton CLI
+
+For a multipart **folder** created by this project's CLI adapter, give its path relative to My Files and a new local filename.
+
+```sh
+backup --proton-drive-login --restore-parts-native SESSION_FILE backups/nightly.zip restored.zip
+backup --verify restored.zip
+```
+
+The native client reads the signed `backup-parts-v1` completion record, authenticates the numbered parts and verifies the assembled SHA-256 digest before publishing the archive. Nonfinal parts must be exactly 32 MiB. The limit is 65,536 parts or 2 TiB. The client refuses an existing output, a missing completion record or a mismatched checksum.
+
+Use a private directory with room for the archive and one part. Interrupted runs can leave plaintext files with `.proton-chunk`, `.proton-chunk.proton-part` or `.proton-assembly` suffixes. Check for these after a crash. Retry with a fresh output name to restart from the beginning. The command accepts no revision or resume options.
 
 ## Back up to your own Proton Drive
 
@@ -385,13 +692,21 @@ With `resume=true`, archives larger than 32 MiB use a **folder** named after the
 
 ## Verification
 
-The offline gate runs a loopback provider, native authentication and listing fixtures, and a local stand-in for the official CLI. The live gate defaults to the signed-in CLI account for My Files. To test the native client, set the two credential variables above and export `BACKUP_PROTON_DRIVE_COMPAT_NATIVE_SESSION_FILE` with the encrypted session path. Use a disposable folder. It creates a test ZIP, uploads it and the folder inventory, restores the ZIP, compares all bytes and verifies the restored archive. The remote test files remain in the specified folder.
+For a fresh login, use the [interactive Proton tests](TESTING.md#interactive-proton-sign-in-and-interoperability). They can require a physical key or a CAPTCHA and compare an existing My Files revision against an independent local copy. They keep the session in memory and attempt sign-out at the end.
+
+The offline gate runs a loopback provider, native authentication and listing fixtures, and a local stand-in for the official CLI. The live gate defaults to the signed-in CLI account for My Files. To test the native client, set the credential variables or keyring account above and export `BACKUP_PROTON_DRIVE_COMPAT_NATIVE_SESSION_FILE` with the encrypted session path. Use a disposable folder. It creates a test ZIP, uploads it and the folder inventory, restores the ZIP, compares all bytes and verifies the restored archive. The remote test files remain in the specified folder.
 
 ```sh
 BACKUP_PROTON_DRIVE_COMPAT_REMOTE=protondrive://my-files/backup-test/ tools/bin/check_proton_drive_compatibility
 ```
 
 ## Existing descriptor-based providers
+
+For a provider that already supplies a descriptor and login proof, use the positional login form below. Replace the sample address and username. The proof and optional MFA code are visible in process arguments. Use this form only in a private environment and never substitute your account password for the proof.
+
+```sh
+backup --proton-drive-login provider.json me@example.com myuser PASSWORD_PROOF
+```
 
 The following settings and limitations apply to the Ada provider contract. A configured session file continues to select that contract, even for a share named `my-files`.
 

@@ -3,6 +3,8 @@
 This file is generated from `tools/cli_surface.conf` by `tools/bin/generate_cli_surface`.
 Do not edit it directly.
 
+See [Proton Drive operations](PROTON_OPERATIONS.md) for worked examples, option combinations and recovery.
+
 ## Command Modes
 
 | Mode | Selector | Positionals | Notes |
@@ -35,10 +37,36 @@ Do not edit it directly.
 | `proton-drive-sync-preview` | `--sync --native SESSION_FILE [--parents] --remote protondrive://my-files/PATH` | `ARCHIVE.zip --dry-run` | checks a local ZIP and previews sync without changing Drive files |
 | `proton-drive-sync-missing` | `--sync --native SESSION_FILE --if-missing [--parents] --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | syncs only to a new file and stops on a name conflict |
 | `proton-drive-sync-guard` | `--sync --native SESSION_FILE --if-revision ID --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | syncs only if the expected revision is active |
-| `proton-drive-tree` | `--sync-tree --native SESSION_FILE --remote protondrive://my-files/FOLDER` | `LOCAL_DIR STATE_DIR [--two-way] [--dry-run / --watch SECONDS]` | incremental folder sync with conflict detection |
+| `proton-drive-service` | `--sync-service COMMAND` | `[--advanced]` | preview or manage a systemd user unit, macOS launch agent or Windows task |
+| `proton-drive-pause` | `--sync-pause STATE_DIR` | `none` | pauses native tree sync |
+| `proton-drive-resume` | `--sync-resume STATE_DIR` | `none` | continues paused native tree sync |
+| `proton-drive-dashboard` | `--sync-dashboard STATE_DIR` | `none` | shows the latest sync result with terminal refresh |
+| `proton-drive-status` | `--sync-status STATE_DIR` | `none` | prints the last recorded Proton tree sync result |
+| `proton-drive-tree` | `--sync-tree --native SESSION_FILE --remote protondrive://my-files/FOLDER` | `LOCAL_DIR STATE_DIR [--two-way] [--detect-renames] [--propagate-deletes] [--skip-special] [--prefer-local / --prefer-remote / --keep-both / --ask-conflicts] [--remote-resume] [--sync-ignore FILE] [--queue-offline] [--notify] [--dry-run / --watch SECONDS]` | incremental folder sync with conflict detection |
 | `proton-drive-revision` | `--upload --native SESSION_FILE --new-revision [--if-revision ID] --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | adds a revision to an existing file and stops on a conflict |
 | `proton-drive-folder` | `--proton-drive-login --mkdir-native SESSION_FILE [--parents] PATH` | `none` | creates a folder or ensures a complete folder path under My Files |
+| `proton-drive-move-folder` | `--proton-drive-login --move-folder-native SESSION_FILE SOURCE DEST` | `none` | renames or moves a folder under My Files |
 | `proton-drive-move` | `--proton-drive-login --move-native SESSION_FILE SOURCE DEST` | `none` | renames or moves a file under My Files |
+| `proton-drive-lookup-key` | `--proton-drive-login --lookup-key-native SESSION_FILE EMAIL` | `[--fingerprint HEX OUTPUT.asc]` | lists Proton address keys or saves a verified match to a new file |
+| `proton-drive-check-key` | `--proton-drive-login --check-key-native EMAIL PUBLIC_KEY.asc` | `none` | checks a pinned certificate offline and prints the primary fingerprint |
+| `proton-drive-create-share` | `--proton-drive-login --create-share-native SESSION_FILE PATH` | `none` | creates a share for a file or folder in My Files |
+| `proton-drive-invite-external` | `--proton-drive-login --invite-external-native SESSION_FILE SHARE_ID ROLE EMAIL` | `none` | invites an external viewer or editor |
+| `proton-drive-public-link` | `--proton-drive-login --public-link-native SESSION_FILE SHARE_ID ROLE EXPIRY` | `[--update LINK_ID] [--password / --clear-password]` | creates or updates a public link |
+| `proton-drive-invite` | `--proton-drive-login --invite-native SESSION_FILE SHARE_ID ROLE --recipient EMAIL PUBLIC_KEY.asc` | `none` | invites a Proton viewer or editor to an existing share |
+| `proton-drive-accept` | `--proton-drive-login --accept-native SESSION_FILE SHARE_ID INVITATION_ID --signer EMAIL PUBLIC_KEY.asc` | `none` | verifies an invitation and accepts membership |
+| `proton-drive-inbox` | `--proton-drive-login --inbox-native SESSION_FILE` | `none` | lists pending file and folder invitations |
+| `proton-drive-decline` | `--proton-drive-login --decline-native SESSION_FILE SHARE_ID INVITATION_ID` | `none` | declines a pending invitation |
+| `proton-drive-share-access` | `--proton-drive-login --share-access-native SESSION_FILE SHARE_ID GROUP` | `[ID ACTION]` | manages members, invitations and existing public links |
+| `proton-drive-parts` | `--proton-drive-login --restore-parts-native SESSION_FILE REMOTE_FOLDER OUTPUT` | `none` | reassembles and verifies a CLI multipart archive without the Proton CLI |
+| `proton-drive-shared-file` | `--proton-drive-login --restore-shared-file-native SESSION_FILE SHARE_ID OUTPUT` | `[--remote-resume] [--signer EMAIL PUBLIC_KEY.asc] [--contributor EMAIL KEY.asc]...` | downloads a directly shared file |
+| `proton-drive-shares` | `--proton-drive-login --shares-native SESSION_FILE` | `none` | lists share and volume IDs |
+| `proton-drive-list-share` | `--proton-drive-login --list-share-native SESSION_FILE SHARE_ID` | `[FOLDER] [--signer EMAIL PUBLIC_KEY.asc] [--contributor EMAIL KEY.asc]...` | lists a verified folder share |
+| `proton-drive-sync-share` | `--proton-drive-login --sync-share-native SESSION_FILE SHARE_ID PATH INPUT` | `--dry-run / --if-missing / --if-revision ID [--remote-resume] [--signer EMAIL PUBLIC_KEY.asc] [--contributor EMAIL KEY.asc]...` | previews or guards a shared file update |
+| `proton-drive-upload-share` | `--proton-drive-login --upload-share-native SESSION_FILE SHARE_ID PATH INPUT` | `[--remote-resume] [--signer EMAIL PUBLIC_KEY.asc] [--contributor EMAIL KEY.asc]...` | creates a file in a verified folder share |
+| `proton-drive-restore-share` | `--proton-drive-login --restore-share-native SESSION_FILE SHARE_ID PATH OUTPUT` | `[--remote-resume] [--signer EMAIL PUBLIC_KEY.asc] [--contributor EMAIL KEY.asc]...` | downloads a file from a verified folder share |
+| `proton-drive-list-trash-names` | `--proton-drive-login --list-trash-names-native SESSION_FILE` | `none` | lists My Files Trash link IDs with verified names when available |
+| `proton-drive-list-trash` | `--proton-drive-login --list-trash-native SESSION_FILE` | `none` | lists My Files Trash link IDs |
+| `proton-drive-delete-trash` | `--proton-drive-login --delete-trash-native SESSION_FILE LINK_ID --permanent` | `none` | permanently deletes a confirmed Trash item |
 | `proton-drive-untrash` | `--proton-drive-login --untrash-native SESSION_FILE LINK_ID` | `none` | recovers an item from Trash |
 | `proton-drive-trash` | `--proton-drive-login --trash-native SESSION_FILE [--if-revision ID] PATH [--dry-run]` | `none` | previews or moves a file under My Files to Trash |
 | `pcloud-clean-temp` | `--pcloud-clean-temp --remote URL` | `none` | deletes stale backup-managed pCloud temporary upload objects and exits |

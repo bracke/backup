@@ -1,4 +1,8 @@
+with Ada.Directories;
+with Ada.Environment_Variables;
 with Project_Tools.Test_Fixtures;
+with Project_Tools.Processes;
+with Ada.Strings.Unbounded;
 with Ada.Strings.Fixed;
 with Ada.Text_IO;
 with Backup_Tool_Support;
@@ -14,12 +18,75 @@ procedure Check_Proton_Drive_Compatibility is
      Backup_Tool_Support.Env ("BACKUP_PROTON_DRIVE_COMPAT_STRICT") = "1"
      or else Backup_Tool_Support.Env ("CI") = "true";
    Allow      : constant Boolean := Backup_Tool_Support.Env ("BACKUP_PROTON_DRIVE_COMPAT_ALLOW_FIXTURE") = "1";
+
+   procedure Check_Arguments is
+      package P renames Project_Tools.Processes;
+      Canary : constant String := "private-test-value";
+      Login : constant String := "--proton-drive-login ";
+      Share : constant String := "Check share arguments";
+      Link : constant String := Login & "--public-link-native session share ";
+      Tree : constant String := "--sync-tree --native session --remote protondrive://my-files/folder local state ";
+
+      Live : constant String := "./tests/bin/backup_proton_live_tests";
+      procedure Reject (Command, Expected : String; Program : String := Backup_Bin) is
+         Result : constant P.Captured_Process :=
+           P.Capture_Command (Ada.Directories.Full_Name (Program), P.Split_Arguments (Command),
+                              Input => Canary & ASCII.LF, Err_To_Out => True);
+         use Ada.Strings.Unbounded;
+      begin
+         if Result.Status /= 1 or else Index (Result.Output, Expected) = 0
+           or else Index (Result.Output, Canary) > 0
+         then
+            Backup_Tool_Support.Fail ("Proton CLI did not reject invalid arguments safely for " & Expected);
+         end if;
+      end Reject;
+   begin
+      Reject (Login & "--create-share-native session ../" & Canary, Share);
+      Reject (Login & "--lookup-key-native session a@example.invalid --fingerprint", "Invalid native Proton");
+      Reject (Login & "--restore-parts-native session path output extra", "Invalid native Proton");
+      Reject (Login & "--unknown-native session path " & Canary, "Invalid native Proton");
+      --  A correctly parsed signer reaches credential loading. Force it to
+      --  fail before account access even on a configured workstation.
+      declare
+         package Env renames Ada.Environment_Variables;
+         Name : constant String := "BACKUP_PROTON_SESSION_KEY_FILE";
+         Present : constant Boolean := Env.Exists (Name);
+         Original : constant String := Env.Value (Name, "");
+      begin
+         Env.Set (Name, ".");
+         Reject (Login & "--list-share-native session share --signer user@example.org --fingerprint "
+                 & "1234567890123456789012345678901234567890 --contributor writer@example.org AGENTS.md",
+                 "Cannot read Proton credentials");
+         if Present then
+            Env.Set (Name, Original);
+         else
+            Env.Clear (Name);
+         end if;
+      end;
+      Reject (Login & "--invite-external-native session share admin " & Canary & "@example.org", Share);
+      Reject (Link & "owner never", Share);
+      Reject (Link & "viewer 1", Share);
+      Reject (Link & "editor -1", Share);
+      Reject (Link & "viewer never --clear-password", Share);
+      Reject (Link & "viewer never --update ../" & Canary, Share);
+      Reject (Link & "editor never --password " & Canary, Share);
+      Reject (Tree & "--skip-special --skip-special", "Use --sync-tree");
+      Reject (Tree & "--watch 0 --skip-special", "Use --sync-tree");
+      Reject ("--require-security-key", "backup_proton_live_tests --live", Live);
+      Reject ("--live --require-captcha --require-captcha", "backup_proton_live_tests --live", Live);
+      Reject ("--live --compare ../escape " & Canary, "backup_proton_live_tests --live", Live);
+      Reject ("--live --require-security-key --require-captcha", "Interactive terminal required", Live);
+      Ada.Text_IO.Put_Line ("Proton native CLI rejection tests passed");
+   end Check_Arguments;
 begin
    if Remote = "" then
       if Strict and then not Allow then
          Backup_Tool_Support.Fail ("real Proton Drive compatibility settings are required in CI/strict mode");
       end if;
+      Check_Arguments;
       Backup_Tool_Support.Run ("proton-drive fixture", Fixture, [1 .. 0 => <>]);
+      Backup_Tool_Support.Run
+        ("proton-drive multipart recovery", "./tests/bin/backup_proton_recovery_tests", [1 .. 0 => <>]);
       Backup_Tool_Support.Run
         ("proton-drive native authentication", "./tests/bin/backup_proton_native_tests", [1 .. 0 => <>]);
       Backup_Tool_Support.Run
@@ -54,13 +121,15 @@ begin
         "retry_count=1" & ASCII.LF;
    begin
       if Native /= "" and then
-        (Session_File /= "" or else Backup_Tool_Support.Env ("BACKUP_PROTON_SESSION_KEY_FILE") = ""
-         or else Backup_Tool_Support.Env ("BACKUP_PROTON_MAILBOX_PASSWORD_FILE") = ""
+        (Session_File /= "" or else
+           (Backup_Tool_Support.Env ("BACKUP_PROTON_KEYRING_ACCOUNT") = ""
+            and then (Backup_Tool_Support.Env ("BACKUP_PROTON_SESSION_KEY_FILE") = ""
+                      or else Backup_Tool_Support.Env ("BACKUP_PROTON_MAILBOX_PASSWORD_FILE") = ""))
          or else Backup_Tool_Support.Env ("BACKUP_PROTON_DRIVE_COMPAT_API_BASE") /= ""
          or else Backup_Tool_Support.Env ("BACKUP_PROTON_DRIVE_COMPAT_USER_ADDRESS") /= ""
          or else Backup_Tool_Support.Env ("BACKUP_PROTON_DRIVE_COMPAT_APP_VERSION") /= "")
       then
-         Backup_Tool_Support.Fail ("Use the native session with both credential files and no descriptor settings");
+         Backup_Tool_Support.Fail ("Use a keyring or both credential files without descriptor settings");
       end if;
       if Session_File = ""
         and then Ada.Strings.Fixed.Index (Remote, "protondrive://my-files/") /= 1

@@ -5,6 +5,7 @@ with Ada.Streams.Stream_IO;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with Backup.Proton_CLI;
+with Backup.Jobs;
 with Backup.Remote;
 with GNAT.OS_Lib;
 with Hostkit.Fs;
@@ -42,6 +43,7 @@ procedure Backup_Proton_CLI_Tests is
       elsif Verb = "create-folder" then
          FS.Create_Directory (Root & Prev & "/" & Last);
       elsif Verb = "info" then
+         Files.Write_Raw_File (Root & "/cli-info", "called");
          if not FS.Exists (Root & Last) then
             Error ("Node not found: " & Last);
          elsif FS.Kind (Root & Last) = FS.Directory then
@@ -111,6 +113,7 @@ procedure Backup_Proton_CLI_Tests is
          Direct : Remote_Options;
       begin
          Direct.Proton_Drive_Native_Session_File := To_Unbounded_String (Root & "/missing-session");
+         Env.Clear ("BACKUP_PROTON_KEYRING_ACCOUNT");
          Env.Clear ("BACKUP_PROTON_SESSION_KEY_FILE");
          Env.Clear ("BACKUP_PROTON_MAILBOX_PASSWORD_FILE");
          Expect (Upload_Archive (URL, Source, Direct, Report, Diagnostic), Remote_Authentication_Failed);
@@ -122,6 +125,22 @@ procedure Backup_Proton_CLI_Tests is
          Direct.Proton_Drive_Session_File := To_Unbounded_String ("descriptor");
          Expect (Upload_Archive (URL, Source, Direct, Report, Diagnostic), Remote_Invalid_URL);
          pragma Assert (not FS.Exists (Restore) and then not FS.Exists (Root & "/my-files/Nightly copies"));
+         declare
+            use type Backup.Jobs.Job_Status;
+            Job : constant String := Root & "/retention.conf";
+         begin
+            --  Inventory for a native job must never reach the signed-in CLI,
+            --  even when the native credentials cannot be loaded.
+            Files.Write_Raw_File
+              (Job, "format=backup-job-v1" & ASCII.LF & "name=retention" & ASCII.LF &
+               "source=" & Source & ASCII.LF & "output=" & Root & "/retained.zip" & ASCII.LF &
+               "dry_run=true" & ASCII.LF & "remote=protondrive://my-files/jobs/" & ASCII.LF &
+               "remote_proton_drive_native_session_file=" & Root & "/missing-session" & ASCII.LF &
+               "upload_after=true" & ASCII.LF & "retention_after=true" & ASCII.LF & "retention=count:0" & ASCII.LF);
+            pragma Assert (Backup.Jobs.Execute (Job, Diagnostic => Diagnostic) = Backup.Jobs.Job_Retention_Failed,
+                           To_String (Diagnostic));
+            pragma Assert (not FS.Exists (Root & "/cli-info"));
+         end;
       end;
       Files.Write_Raw_File (Root & "/throttle", "");
       Options.Retry_Count := 1;

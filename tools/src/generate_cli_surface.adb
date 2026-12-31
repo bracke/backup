@@ -99,6 +99,8 @@ procedure Generate_CLI_Surface is
            (T,
             "This file is generated from `tools/cli_surface.conf` by `tools/bin/generate_cli_surface`." & ASCII.LF);
       Append (T, "Do not edit it directly." & ASCII.LF & ASCII.LF);
+      Append (T, "See [Proton Drive operations](PROTON_OPERATIONS.md) for worked examples, " &
+              "option combinations and recovery." & ASCII.LF & ASCII.LF);
       Append (T, "## Command Modes" & ASCII.LF & ASCII.LF);
       Append (T, "| Mode | Selector | Positionals | Notes |" & ASCII.LF);
       Append (T, "| --- | --- | --- | --- |" & ASCII.LF);

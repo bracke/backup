@@ -1789,6 +1789,7 @@ package body Backup.Jobs is
    function Load_Remote_Managed_Backups
      (Remote_URL  : String;
       Output_Path : String;
+      Options     : Backup.Remote.Remote_Options;
       Naming      : Archive_Naming_Policy;
       Candidates  : out Managed_Backup_Vectors.Vector;
       Diagnostic  : out Unbounded_String)
@@ -1799,7 +1800,7 @@ package body Backup.Jobs is
    begin
       Candidates.Clear;
       Status := Backup.Remote.Read_Inventory
-        (Remote_URL, Output_Path, Inventory, Diagnostic);
+        (Remote_URL, Output_Path, Options, Inventory, Diagnostic);
       if Status /= Backup.Remote.Remote_Ok then
          if Length (Diagnostic) = 0 then
             Diagnostic := To_Unbounded_String
@@ -2025,7 +2026,7 @@ package body Backup.Jobs is
          then
             Retention_Status := Load_Remote_Managed_Backups
               (To_String (Job.Remote_URL), To_String (Job.Output_Path),
-               Job.Output_Naming, Candidates, Diagnostic);
+               Job.Remote_Options, Job.Output_Naming, Candidates, Diagnostic);
          else
             Load_Managed_Backups
               (To_String (Job.Output_Path), Job.Output_Naming, Candidates);

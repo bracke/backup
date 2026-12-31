@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.backup.proton-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/me/.local/bin/backup</string>
+    <string>--sync-tree</string>
+    <string>--native</string>
+    <string>/Users/me/.config/backup/session</string>
+    <string>--remote</string>
+    <string>protondrive://my-files/Documents</string>
+    <string>/Users/me/Documents</string>
+    <string>/Users/me/.local/state/backup-sync</string>
+    <string>--two-way</string>
+    <string>--watch</string>
+    <string>300</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BACKUP_PROTON_KEYRING_ACCOUNT</key>
+    <string>me</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>Umask</key>
+  <integer>63</integer>
+</dict>
+</plist>

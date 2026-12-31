@@ -79,6 +79,33 @@ Write an encrypted archive envelope using the selected cipher.
 .TP
 .B --password-file FILE, --password-env NAME, --password-prompt
 Select the password source for encryption or encrypted restore operations.
+.SH PROTON DRIVE
+Native access is experimental and needs no Proton Drive CLI. Use a private session path outside the source tree. Run these commands separately and answer the hidden prompts.
+.nf
+backup --proton-drive-login --native USER SESSION
+backup --proton-drive-login --check-native SESSION
+backup --proton-drive-login --unlock-native SESSION
+.fi
+Login without arguments starts the external CLI flow. For unattended native access set BACKUP_PROTON_KEYRING_ACCOUNT or both BACKUP_PROTON_SESSION_KEY_FILE and BACKUP_PROTON_MAILBOX_PASSWORD_FILE.
+.SS Single archives
+Use an existing ZIP and a full My Files URL. Remove --dry-run to apply the sync. Restore to a new path.
+.nf
+URL=protondrive://my-files/backups/a.zip
+backup --sync --native SESSION --parents --remote $URL a.zip --dry-run
+backup --verify --native SESSION --remote $URL a.zip
+backup --restore-remote --native SESSION --remote $URL copy.zip
+.fi
+Use --remote-resume on transfers to keep checkpoints. Inspect a saved transfer with --resume-pinned after SESSION and --dry-run after the local path on --upload or --restore-remote.
+.SS Folder sync
+Use a separate private state directory on the same filesystem. Preview upload-only sync with
+.nf
+backup --sync-tree --native SESSION --remote protondrive://my-files/docs LOCAL STATE --dry-run
+.fi
+Add --two-way before --dry-run to include downloads. Replace --dry-run with --watch 300 to apply changes repeatedly. Inspect results with backup --sync-status STATE.
+.PP
+See backup --help-advanced and docs/PROTON_OPERATIONS.md in the source tree for service setup, sharing, revision guards, Trash and session revocation.
+.SH EXIT STATUS
+0 indicates success. 1 indicates failure. A failed transfer can leave partial changes.
 .SH FILES
 Example job files are installed below share/examples/backup.
 .SH SEE ALSO

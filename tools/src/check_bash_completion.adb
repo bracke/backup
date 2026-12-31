@@ -29,5 +29,10 @@ begin
    Check ("t", "--retention-policy", "tiered:");
    Check ("--comp", "--output-dir", "");
    Check ("--invalid", "backup", "");
+   Check ("--sync-t", "backup", "--sync-tree");
+   Check ("--nat", "--verify", "--native");
+   Check ("--nat", "--proton-drive-login", "--native");
+   Check ("--restore-shared-", "--proton-drive-login", "--restore-shared-file-native");
+   Check ("preview-m", "--sync-service", "preview-macos");
    Ada.Text_IO.Put_Line ("backup completion check passed");
 end Check_Bash_Completion;

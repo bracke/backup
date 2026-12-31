@@ -4,6 +4,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "31 2 * * 0"
 
 jobs:
   linux-release-check:
@@ -41,7 +43,7 @@ jobs:
       - name: Install Ada toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gnat gprbuild fish zsh
+          sudo apt-get install -y fish zsh libsodium-dev
           # The independent local TLS-server test fixture links -lssl -lcrypto.
           sudo apt-get install -y libssl-dev
           command -v pwsh || sudo snap install powershell --classic
@@ -77,6 +79,8 @@ jobs:
           BACKUP_GOOGLE_DRIVE_COMPAT_ALLOW_FIXTURE: "1"
           BACKUP_PCLOUD_COMPAT_ALLOW_FIXTURE: "1"
           BACKUP_PROTON_DRIVE_COMPAT_ALLOW_FIXTURE: "1"
+          BACKUP_TEST_SODIUM: "1"
+          BACKUP_TEST_PROTON_FILE_LIMIT: "1"
           BACKUP_S3_COMPAT_REMOTE: ${{ secrets.BACKUP_S3_COMPAT_REMOTE }}
           BACKUP_S3_COMPAT_ENDPOINT: ${{ secrets.BACKUP_S3_COMPAT_ENDPOINT }}
           BACKUP_S3_COMPAT_REGION: ${{ secrets.BACKUP_S3_COMPAT_REGION }}
@@ -104,6 +108,48 @@ jobs:
           BACKUP_PCLOUD_COMPAT_REGION: ${{ secrets.BACKUP_PCLOUD_COMPAT_REGION }}
           BACKUP_PCLOUD_COMPAT_STRICT: ${{ vars.BACKUP_PCLOUD_COMPAT_STRICT }}
         run: tools/bin/check_all
+      - name: Proton endurance and multipart restore under a 768 MiB address space limit
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        working-directory: backup
+        env:
+          BACKUP_TEST_SODIUM: "1"
+          BACKUP_TEST_PROTON_LARGE: "1"
+          BACKUP_TEST_PROTON_STRESS: "1"
+        run: |
+          ulimit -v 786432
+          ./tests/bin/backup_proton_native_tests
+      - name: Record native Proton line and branch coverage
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        working-directory: backup
+        env:
+          BACKUP_TEST_SODIUM: "1"
+        run: |
+          (cd tests && alr exec -- gprbuild -P tests.gpr -j4 -p --subdirs=proton-cov \
+            backup_proton_native_tests.adb -cargs:Ada -O1 -g0 --coverage -largs --coverage)
+          ./tests/bin/proton-cov/backup_proton_native_tests
+          alr exec -- gcov -b -n obj/linux/development/proton-cov/{backup-proton_trees,proton_drive*}.gcno \
+            tests/obj/linux/development/proton-cov/backup_proton_native_tests.gcno
+      - name: Native Proton round trip on a dedicated test account
+        if: github.event_name == 'schedule' && vars.PROTON_LIVE_TESTS == 'enabled'
+        working-directory: backup
+        env:
+          BACKUP_PROTON_DRIVE_COMPAT_REMOTE: protondrive://my-files/backup-ci/${{ github.run_id }}-${{ github.run_attempt }}/
+          SESSION_DATA: ${{ secrets.PROTON_CI_SESSION_BASE64 }}
+          SESSION_KEY: ${{ secrets.PROTON_CI_SESSION_KEY }}
+          MAILBOX: ${{ secrets.PROTON_CI_MAILBOX_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "${dir:?}"' EXIT
+          printf '%s' "${SESSION_DATA:?Missing disposable session}" | base64 --decode > "$dir/session"
+          printf '%s' "${SESSION_KEY:?Missing session key}" > "$dir/key"
+          printf '%s' "${MAILBOX:?Missing mailbox credential}" > "$dir/mailbox"
+          unset SESSION_DATA SESSION_KEY MAILBOX
+          export BACKUP_PROTON_DRIVE_COMPAT_NATIVE_SESSION_FILE="$dir/session"
+          export BACKUP_PROTON_SESSION_KEY_FILE="$dir/key"
+          export BACKUP_PROTON_MAILBOX_PASSWORD_FILE="$dir/mailbox"
+          tools/bin/check_proton_drive_compatibility
 
   windows-build-check:
     name: Windows native build check
@@ -185,6 +231,19 @@ jobs:
       - name: Run HTTP remote live tests on Windows
         working-directory: backup/tests
         run: .\bin\backup_http_remote_live_tests.exe
+      - name: Proton recovery on Windows
+        working-directory: backup
+        run: .\tests\bin\backup_proton_recovery_tests.exe
+      - name: Verify the interactive test requires a terminal on Windows
+        working-directory: backup
+        shell: bash
+        run: |
+          status=0
+          output=$(./tests/bin/backup_proton_live_tests.exe --live --require-security-key </dev/null 2>&1) || status=$?
+          test "$status" = 1 && [[ "$output" == *"Interactive terminal required"* ]]
+      - name: Native Proton fixture on Windows
+        working-directory: backup
+        run: .\tests\bin\backup_proton_native_tests.exe
 
 
   macos-build-check:
@@ -226,3 +285,15 @@ jobs:
       - name: Run HTTP remote live tests on macOS
         working-directory: backup/tests
         run: ./bin/backup_http_remote_live_tests
+      - name: Proton recovery on macOS
+        working-directory: backup
+        run: ./tests/bin/backup_proton_recovery_tests
+      - name: Verify the interactive test requires a terminal on macOS
+        working-directory: backup
+        run: |
+          status=0
+          output=$(./tests/bin/backup_proton_live_tests --live --require-captcha </dev/null 2>&1) || status=$?
+          test "$status" = 1 && [[ "$output" == *"Interactive terminal required"* ]]
+      - name: Native Proton fixture on macOS
+        working-directory: backup
+        run: ./tests/bin/backup_proton_native_tests

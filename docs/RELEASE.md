@@ -35,7 +35,7 @@ The checker requires:
 - `tests/bin/backup_http_remote_live_tests` runs the deterministic local Ada HTTP/HTTPS fixture for upload, download, verify, index, delete, auth, TLS, and retry coverage
 - CI is wired to run `tools/bin/check_all` on Linux
 - CI checks out every local sibling pin, including `terminal_styles` and `i18n`
-- CI builds the main project and runs both maintained test executables on `windows-latest` and `macos-latest`
+- CI builds the main project and runs the general, HTTP and native Proton tests on `windows-latest` and `macos-15-intel`
 - the release checker is built through `tools/tools.gpr` against the sibling `project_tools` library
 - generated Alire, config, object, binary, proof, and temporary test artifacts are ignored
 - checked-in man page, advanced-help catalog entries, shell completions, generated Ada help-order package, and `docs/CLI_SURFACE.md` command-mode contract match `tools/cli_surface.conf` through `tools/bin/generate_cli_surface`

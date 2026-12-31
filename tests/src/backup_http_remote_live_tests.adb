@@ -691,6 +691,7 @@ procedure Backup_HTTP_Remote_Live_Tests is
    end Fixture_Server;
 
    task body Fixture_Server is
+      Proton_Objects : array (Boolean) of Unbounded_String;
       use Ada.Streams;
       Server      : GNAT.Sockets.Socket_Type;
       Peer        : GNAT.Sockets.Socket_Type;
@@ -873,7 +874,22 @@ procedure Backup_HTTP_Remote_Live_Tests is
                  or else Header_Value (Request_Headers, "Authorization") =
                    "Bearer refreshed-pcloud-token";
             begin
-               if P = "/proton/auth/refresh" and then M = "POST" then
+               if P in "/proton/auth/login" | "/proton/auth/session" and then M = "POST" then
+                  Send_Response (Peer, "200 OK", "{""uid"":""u"",""access_token"":""saved"",""address_id"":""a""}");
+               elsif P in "/objects/jobs/sample.zip" | "/objects/jobs/backup-remote-index-v1" then
+                  declare
+                     Data : Unbounded_String renames Proton_Objects (P = "/objects/jobs/sample.zip");
+                  begin
+                     if M = "PUT" and then Starts_With (To_String (Payload), "PROTON-STREAM-BLOCK-V1") then
+                        Data := Payload;
+                        Send_Response (Peer, "201 Created");
+                     elsif M = "GET" and then Length (Data) > 0 then
+                        Send_Response (Peer, "200 OK", To_String (Data));
+                     else
+                        Send_Response (Peer, "404 Not Found");
+                     end if;
+                  end;
+               elsif P = "/proton/auth/refresh" and then M = "POST" then
                   if Header_Value (Request_Headers, "Authorization") = "Bearer rejected" then
                      Send_Response (Peer, "200 OK", "{""uid"":""other"",""access_token"":""wrong""}");
                   elsif To_String (Payload) = "refresh_token=old" then
@@ -1662,6 +1678,54 @@ begin
    Write_File (Secure_Local, "secure archive" & ASCII.LF);
 
    Server.Ready (Port);
+   declare
+      use type Proton_Drive.SDK_Status;
+      Path : constant String := Root & "/provider.json";
+      Base : constant String := "http://127.0.0.1:" & Image (Port);
+      Options : Backup.Remote.Remote_Options;
+      Remote : constant String := "protondrive://share/jobs/sample.zip";
+      Output : constant String := Root & "/provider-copy.zip";
+      Config : constant Proton_Drive.Client_Config :=
+        (App_Version => To_Unbounded_String ("external-drive-backup@0.1.0-alpha"),
+         API_Base => To_Unbounded_String (Proton_Drive.Default_API_Base),
+         Session_File => To_Unbounded_String (Path), User_Address => To_Unbounded_String ("user@example.com"),
+         Share_Id => To_Unbounded_String ("share"));
+      Request : constant Proton_Drive.Auth_Request :=
+        (Username => To_Unbounded_String ("fixture"), Password_Proof => To_Unbounded_String ("fixture-proof"),
+         others => <>);
+   begin
+      Write_File (Path, "{""uid"":""u"",""access_token"":""old"",""address_id"":""a""," &
+                  """address_key_id"":""k"",""address_key_material"":""key""," &
+                  """metadata_key_id"":""m"",""metadata_hmac_key"":""test"",""node_key_material"":""node""," &
+                  """content_key_material"":""content"",""content_hmac_key"":""tag""," &
+                  """proton_drive_operation_base_url"":""" & Base & "/proton""," &
+                  """proton_drive_upload_url"":""" & Base & "/objects{remote_path}""," &
+                  """proton_drive_download_url"":""" & Base & "/objects{remote_path}""}");
+      Write_File (Path & ".proton-new", "other writer");
+      Check (Proton_Drive.Login_And_Save_Session (Config, Request, Diagnostic) = Proton_Drive.SDK_Invalid_Config
+             and then Index (Diagnostic, "Could not save") > 0
+             and then Ada.Strings.Fixed.Index (Read_Text_File (Path), "old") > 0,
+             "Proton descriptor write error preserves original " & To_String (Diagnostic));
+      Ada.Directories.Delete_File (Path & ".proton-new");
+      Check (Proton_Drive.Login_And_Save_Session (Config, Request, Diagnostic) = Proton_Drive.SDK_Ok,
+             "Proton descriptor atomic save " & To_String (Diagnostic));
+      Options.Proton_Drive_App_Version := Config.App_Version;
+      Options.Proton_Drive_Session_File := Config.Session_File;
+      Options.Proton_Drive_User_Address := Config.User_Address;
+      Status := Backup.Remote.Upload_Archive (Remote, Local, Options, Report, Diagnostic);
+      Check (Status = Backup.Remote.Remote_Ok and then Report.Verified,
+             "Proton provider encrypted upload and readback " & To_String (Diagnostic));
+      Write_File (Output, "prior");
+      Write_File (Output & ".proton-new", "other writer");
+      Status := Backup.Remote.Download_Archive (Remote, Output, Options, Report, Diagnostic);
+      Check (Status /= Backup.Remote.Remote_Ok and then Ada.Strings.Fixed.Index (Read_Text_File (Output), "prior") > 0,
+             "Proton failed provider download preserves destination");
+      Ada.Directories.Delete_File (Output & ".proton-new");
+      Status := Backup.Remote.Download_Archive (Remote, Output, Options, Report, Diagnostic);
+      Check (Status = Backup.Remote.Remote_Ok
+             and then Project_Tools.Files.Read_Raw_File (Output) = Project_Tools.Files.Read_Raw_File (Local),
+             "Proton provider encrypted restore " & To_String (Diagnostic));
+   end;
    declare
       use type Proton_Drive.SDK_Status;
       Path : constant String := Root & "/proton.json";

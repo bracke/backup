@@ -344,7 +344,7 @@ begin
    Require_Text ("docs/RELEASE.md", "tools/bin/check_all");
    Require_Text ("docs/RELEASE.md", "bin/backup");
    Require_Text ("docs/RELEASE.md", "windows-latest");
-   Require_Text ("docs/RELEASE.md", "macos-latest");
+   Require_Text ("docs/RELEASE.md", "macos-15-intel");
    Require_Text ("docs/RELEASE.md", "docs/history");
    Require_Text ("docs/RELEASE.md", "Fish, Zsh, and PowerShell completion smoke scripts");
    Require_Text ("docs/RELEASE.md", "tools/bin/generate_cli_surface");
@@ -489,7 +489,7 @@ begin
    Require_Text ("tests/src/backup_zip_tests.adb", "backup can consume zlib ZIP_Files");
    Require_Text (".github/workflows/ci.yml", "tools/bin/check_all");
    Require_Text (".github/workflows/ci.yml", "windows-latest");
-   Require_Text (".github/workflows/ci.yml", "macos-latest");
+   Require_Text (".github/workflows/ci.yml", "macos-15-intel");
    Require_Text
      (".github/workflows/ci.yml",
       "project_tools/.github/actions/checkout-ada-siblings@main");
@@ -501,14 +501,21 @@ begin
    Require_Text (".github/workflows/ci.yml", ".\bin\tests.exe");
    Require_Text (".github/workflows/ci.yml",
                  ".\bin\backup_http_remote_live_tests.exe");
-   Require_Text ("docs/RELEASE.md", "runs both maintained test executables");
+   Require_Text ("docs/RELEASE.md", "runs the general, HTTP and native Proton tests");
+   Require_Text (".github/workflows/ci.yml", ".\tests\bin\backup_proton_native_tests.exe");
+   Require_Text (".github/workflows/ci.yml", "./tests/bin/backup_proton_native_tests");
+   Require_Text (".github/workflows/ci.yml", "BACKUP_TEST_SODIUM");
+   Require_Text ("tests/tests.gpr", "backup_proton_recovery_tests.adb");
+   Require_Text ("tests/tests.gpr", "backup_proton_live_tests.adb");
+   Require_Text (".github/workflows/ci.yml", "backup_proton_live_tests.exe --live");
+   Require_Text (".github/workflows/ci.yml", "backup_proton_live_tests --live");
    Require_Text ("docs/RELEASE.md", "gprinstall");
    Require_Text ("docs/RELEASE.md", "installed `backup --version`");
    Require_Text ("docs/TESTING.md", "Windows and macOS coverage are execution coverage");
    Require_Text ("docs/TESTING.md", "Always-On Provider Simulation");
    Require_Text ("docs/TESTING.md", "S3, Google Drive, pCloud, and Proton Drive fail-closed behavior");
    Require_Text ("docs/TESTING.md", "fixture fallback must remain an explicit, tested path");
-   Require_Text ("docs/TESTING.md", "macos-latest");
+   Require_Text ("docs/TESTING.md", "macos-15-intel");
    Require_Text ("docs/TESTING.md", "BACKUP_S3_COMPAT_REMOTE");
    Require_Text ("docs/TESTING.md", "BACKUP_GOOGLE_DRIVE_COMPAT_REMOTE");
    Require_Text (".github/workflows/ci.yml", "BACKUP_S3_COMPAT_REMOTE");
@@ -1067,11 +1074,13 @@ begin
    Require_Text (".gitignore", "/tests/tmp*/");
    Require_Text (".gitignore", "/bin/gnatprove/");
 
+   --  Compile the Windows units on the host. Linking requires the Windows
+   --  system libraries and is covered by the native Windows build in CI.
    Step
      ("windows platform source check", Root, Env,
       [new String'("BACKUP_TARGET_OS=windows"), new String'(Alr),
        new String'("exec"), new String'("--"), new String'("gprbuild"),
-       new String'("-f"), new String'("-P"), new String'("backup.gpr")]);
+       new String'("-c"), new String'("-P"), new String'("backup.gpr")]);
    Step ("alr build", Root, Alr, [new String'("build")]);
    if Ada.Directories.Exists (Root & "/obj/spark") then
       Project_Tools.Files.Delete_Tree (Root & "/obj/spark");

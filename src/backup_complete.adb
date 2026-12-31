@@ -69,7 +69,9 @@ procedure Backup_Complete is
                end loop;
                Put_Line (Name & "[" & Label & "]:value:(" & To_String (Escaped) & ")");
          end case;
-      elsif Key = Name and then Kind /= Flag then
+      elsif Key = Name and then Kind /= Flag
+        and then not (Key = "--verify" and then Prefix'Length >= 2 and then Matches ("--native"))
+      then
          Has_Value := True;
          if Kind = Variable_Name then
             Ada.Environment_Variables.Iterate (Variable'Access);
@@ -147,6 +149,73 @@ begin
    Option ("--pcloud-oauth-url");
    Option ("--pcloud-oauth-token");
    Option ("--proton-drive-login");
+   Option ("--native");
+   Option ("--check-native", File_Name);
+   Option ("--quota-native", File_Name);
+   Option ("--unlock-native", File_Name);
+   Option ("--logout-native", File_Name);
+   Option ("--list-native", File_Name);
+   Option ("--revisions-native", File_Name);
+   Option ("--mkdir-native", File_Name);
+   Option ("--move-native", File_Name);
+   Option ("--move-folder-native", File_Name);
+   Option ("--lookup-key-native", File_Name);
+   Option ("--check-key-native");
+   Option ("--create-share-native", File_Name);
+   Option ("--invite-native", File_Name);
+   Option ("--invite-external-native", File_Name);
+   Option ("--public-link-native", File_Name);
+   Option ("--accept-native", File_Name);
+   Option ("--decline-native", File_Name);
+   Option ("--inbox-native", File_Name);
+   Option ("--share-access-native", File_Name);
+   Option ("--restore-parts-native", File_Name);
+   Option ("--restore-shared-file-native", File_Name);
+   Option ("--shares-native", File_Name);
+   Option ("--list-share-native", File_Name);
+   Option ("--sync-share-native", File_Name);
+   Option ("--upload-share-native", File_Name);
+   Option ("--restore-share-native", File_Name);
+   Option ("--list-trash-names-native", File_Name);
+   Option ("--list-trash-native", File_Name);
+   Option ("--delete-trash-native", File_Name);
+   Option ("--untrash-native", File_Name);
+   Option ("--trash-native", File_Name);
+   Option ("--sync-service", Choice, "Proton sync service",
+           "preview preview-macos preview-windows setup start stop restart status enable disable");
+   Option ("--sync-pause", File_Name);
+   Option ("--sync-resume", File_Name);
+   Option ("--sync-status", File_Name);
+   Option ("--sync-dashboard", File_Name);
+   Option ("--sync-tree");
+   Option ("--sync-ignore", File_Name);
+   Option ("--advanced");
+   Option ("--two-way");
+   Option ("--detect-renames");
+   Option ("--propagate-deletes");
+   Option ("--skip-special");
+   Option ("--prefer-local");
+   Option ("--prefer-remote");
+   Option ("--keep-both");
+   Option ("--ask-conflicts");
+   Option ("--queue-offline");
+   Option ("--notify");
+   Option ("--watch");
+   Option ("--revision");
+   Option ("--new-revision");
+   Option ("--if-revision");
+   Option ("--if-missing");
+   Option ("--resume-pinned");
+   Option ("--parents");
+   Option ("--recursive");
+   Option ("--fingerprint");
+   Option ("--signer");
+   Option ("--recipient");
+   Option ("--contributor");
+   Option ("--update");
+   Option ("--password");
+   Option ("--clear-password");
+   Option ("--permanent");
    Option ("--pcloud-clean-temp");
    Option ("--pcloud-check");
    if Zsh then

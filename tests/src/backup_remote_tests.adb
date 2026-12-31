@@ -562,6 +562,15 @@ begin
              "Proton Drive native API mode exposes bounded-memory chunk decision");
       Check (Proton_Drive.Plan_Upload (Native_Config, 5).Part_Count = 3,
              "Proton Drive native API mode exposes streaming upload plan");
+      declare
+         use type Interfaces.Unsigned_64;
+         Plan : constant Proton_Drive.Upload_Plan := Proton_Drive.Plan_Upload (Native_Config, 2 ** 31 + 1);
+      begin
+         Check (Proton_Drive.Next_Chunk_Size (Plan, 0) = 2
+                and then Proton_Drive.Next_Chunk_Size (Plan, 2 ** 31) = 1
+                and then Proton_Drive.Next_Chunk_Size (Plan, Plan.Total_Size) = 0,
+                "Proton provider bounds chunks before narrowing sizes above 2 GiB");
+      end;
       Check (Proton_Drive.Supports_Streaming_Transfer (Native_Config),
              "Proton Drive native API mode requires chunk endpoints for streaming transfer");
       Check (Proton_Drive.Has_Folder_Provider (Native_Config),

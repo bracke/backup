@@ -1,0 +1,29 @@
+services:
+  proton-sync:
+    build:
+      context: ../../..
+      dockerfile: share/examples/backup/proton-sync.Dockerfile
+    user: "${SYNC_UID:?Set SYNC_UID}:${SYNC_GID:?Set SYNC_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid
+    environment:
+      BACKUP_PROTON_SESSION_KEY_FILE: /credentials/session-key
+      BACKUP_PROTON_MAILBOX_PASSWORD_FILE: /credentials/mailbox
+    volumes:
+      - type: bind
+        source: ${SYNC_ROOT:?Set SYNC_ROOT}
+        target: /sync
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SYNC_SESSION:?Set SYNC_SESSION}
+        target: /session
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SYNC_CREDENTIALS:?Set SYNC_CREDENTIALS}
+        target: /credentials
+        read_only: true
+        bind: {create_host_path: false}
+      - /etc/ssl/certs:/etc/ssl/certs:ro

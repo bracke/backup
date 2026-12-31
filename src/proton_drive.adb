@@ -53,6 +53,8 @@ package body Proton_Drive is
             return "Proton Drive SDK crypto is unavailable";
          when SDK_Operations_Unavailable =>
             return "Proton Drive SDK encrypted operations are unavailable";
+         when SDK_Offline =>
+            return "Cannot reach Proton Drive";
          when SDK_HTTP_Failed =>
             return "Proton Drive SDK HTTP request failed";
          when SDK_Not_Found =>
@@ -1024,6 +1026,9 @@ package body Proton_Drive is
       begin
          Ada.Streams.Stream_IO.Read (File, Buffer, Last);
          Ada.Streams.Stream_IO.Close (File);
+         if Last /= Buffer'Last then
+            return "";
+         end if;
          for Index in Result'Range loop
             Result (Index) := Character'Val (Integer (Buffer (Ada.Streams.Stream_Element_Offset (Index))));
          end loop;
@@ -1078,12 +1083,15 @@ package body Proton_Drive is
          return "";
    end File_Slice_Text;
 
-   procedure Write_File_Text (Path : String; Text : String) is
-      File : Ada.Streams.Stream_IO.File_Type;
-      Buffer : Ada.Streams.Stream_Element_Array (1 .. Text'Length);
+   function Write_File_Text (Path : String; Text : String) return Boolean is
+      use GNAT.OS_Lib;
+      Temp : constant String := Path & ".proton-new";
+      FD : File_Descriptor := Invalid_FD;
+      Created, Closed, Removed : Boolean := False;
+      Write_Error : exception;
    begin
-      if Path'Length = 0 then
-         return;
+      if Path = "" or else Hostkit.Fs.Is_Link (Path) then
+         return False;
       end if;
       declare
          Dir : constant String := Ada.Directories.Containing_Directory (Path);
@@ -1091,23 +1099,29 @@ package body Proton_Drive is
          if Dir'Length > 0 and then not Ada.Directories.Exists (Dir) then
             Ada.Directories.Create_Path (Dir);
          end if;
-      exception
-         when others => null;
       end;
-      for Index in Text'Range loop
-         Buffer (Ada.Streams.Stream_Element_Offset (Index - Text'First + 1)) :=
-           Ada.Streams.Stream_Element (Character'Pos (Text (Index)));
-      end loop;
-      Ada.Streams.Stream_IO.Create (File, Ada.Streams.Stream_IO.Out_File, Path, Form => "shared=no");
-      if Text'Length > 0 then
-         Ada.Streams.Stream_IO.Write (File, Buffer);
+      FD := Create_New_File (Temp, Binary);
+      Created := FD /= Invalid_FD;
+      if not Created or else not Backup.Platform.Set_Permissions (Temp, 8#600#)
+        or else (Text'Length > 0 and then Write (FD, Text'Address, Text'Length) /= Text'Length)
+      then
+         raise Write_Error;
       end if;
-      Ada.Streams.Stream_IO.Close (File);
+      Close (FD, Closed);
+      FD := Invalid_FD;
+      if not Closed or else not Hostkit.Fs.Replace_File (Temp, Path) then
+         raise Write_Error;
+      end if;
+      return True;
    exception
       when others =>
-         if Ada.Streams.Stream_IO.Is_Open (File) then
-            Ada.Streams.Stream_IO.Close (File);
+         if FD /= Invalid_FD then
+            Close (FD);
          end if;
+         if Created then
+            Delete_File (Temp, Removed);
+         end if;
+         return False;
    end Write_File_Text;
 
    function HTTP_Status_OK (Code : Natural; For_Upload : Boolean := False) return Boolean is
@@ -1243,10 +1257,7 @@ package body Proton_Drive is
       Text : constant String := Read_Text_File (Path);
    begin
       Session :=
-        (UID           => Null_Unbounded_String,
-         Access_Token  => Null_Unbounded_String,
-         Refresh_Token => Null_Unbounded_String,
-         Address_Id    => Null_Unbounded_String);
+        (others => <>);
 
       if Path'Length = 0 then
          Diagnostic := To_Unbounded_String
@@ -2284,8 +2295,10 @@ package body Proton_Drive is
          return SDK_Provider_Missing;
       end if;
 
-      Write_File_Text
-        (To_String (Config.Session_File), Session_Descriptor_Text (Config, Current));
+      if not Write_File_Text (To_String (Config.Session_File), Session_Descriptor_Text (Config, Current)) then
+         Diagnostic := To_Unbounded_String ("Could not save Proton Drive session descriptor");
+         return SDK_Invalid_Config;
+      end if;
       Diagnostic := To_Unbounded_String
         ("Proton Drive session descriptor updated: " & To_String (Config.Session_File));
       return SDK_Ok;
@@ -2490,7 +2503,7 @@ package body Proton_Drive is
       if Size = 0 then
          Parts := 0;
       elsif Requires_Chunked_Upload (Config, Size) then
-         Parts := Natural ((Size + Chunk - 1) / Chunk);
+         Parts := Natural (1 + (Size - 1) / Chunk);
       else
          Parts := 1;
       end if;
@@ -2501,14 +2514,23 @@ package body Proton_Drive is
          Requires_Chunking => Requires_Chunked_Upload (Config, Size));
    end Plan_Upload;
 
+   function Next_Chunk_Size
+     (Plan : Upload_Plan; Offset : Interfaces.Unsigned_64) return Natural is
+     (if Offset >= Plan.Total_Size then 0
+      else Natural (Interfaces.Unsigned_64'Min (Plan.Total_Size - Offset, Plan.Chunk_Size)));
+
    function Supports_Streaming_Transfer (Config : Client_Config) return Boolean is
    begin
       return Has_Large_Upload_Provider (Config)
         and then Large_Upload_Chunk_Size (Config) <= Large_Upload_Threshold (Config);
    end Supports_Streaming_Transfer;
 
+   function Object_Path (Parent, Name : String) return String is
+     (if Parent = "" then Name elsif Parent (Parent'Last) = '/' then Parent & Name else Parent & "/" & Name);
+
    function Upload_File_In_Chunks
      (Item        : Client;
+      Plan        : Upload_Plan;
       Parent_Path : String;
       Local_Path  : String;
       Remote_Name : String;
@@ -2517,16 +2539,12 @@ package body Proton_Drive is
    is
       Start_URL : constant String := Operation_URL
         (Item.Config, "upload_start", Parent_Path, Remote_Name,
-         Parent_Path & "/" & Remote_Name);
+         Object_Path (Parent_Path, Remote_Name));
       Response_Text : Unbounded_String;
       Code : Natural;
       Status : SDK_Status;
       Upload_Id : Unbounded_String;
-      File_Size : constant Ada.Streams.Stream_IO.Count :=
-        Ada.Streams.Stream_IO.Count (Ada.Directories.Size (Local_Path));
-      Chunk_Size : constant Positive := Large_Upload_Chunk_Size (Item.Config);
       Offset : Ada.Streams.Stream_IO.Count := 0;
-      Part : Positive := 1;
    begin
       Status := Execute_HTTP
         (Item, Http_Client.Types.POST, Start_URL,
@@ -2548,15 +2566,13 @@ package body Proton_Drive is
          return SDK_HTTP_Failed;
       end if;
 
-      while Offset < File_Size loop
+      for Part in 1 .. Plan.Part_Count loop
          declare
-            Remaining : constant Ada.Streams.Stream_IO.Count := File_Size - Offset;
-            This_Size : constant Positive :=
-              Positive'Min (Chunk_Size, Positive (Remaining));
+            This_Size : constant Positive := Next_Chunk_Size (Plan, Interfaces.Unsigned_64 (Offset));
             Chunk : constant String := File_Slice_Text (Local_Path, Offset, This_Size);
             Chunk_URL : constant String := Operation_URL
               (Item.Config, "upload_chunk", Parent_Path, Remote_Name,
-               Parent_Path & "/" & Remote_Name, Upload_Id => To_String (Upload_Id),
+               Object_Path (Parent_Path, Remote_Name), Upload_Id => To_String (Upload_Id),
                Part_Number => Natural_Text (Part));
          begin
             if Chunk'Length /= This_Size then
@@ -2567,30 +2583,29 @@ package body Proton_Drive is
             Status := Execute_HTTP
               (Item, Http_Client.Types.PUT, Chunk_URL,
                Streaming_Content_Block
-                 (Item.Crypto, Parent_Path & "/" & Remote_Name, Part,
+                 (Item.Crypto, Object_Path (Parent_Path, Remote_Name), Part,
                   Interfaces.Unsigned_64 (Offset), Chunk),
                "application/octet-stream", Response_Text, Code, Diagnostic);
             if Status /= SDK_Ok then
                return Status;
             end if;
             Offset := Offset + Ada.Streams.Stream_IO.Count (This_Size);
-            Part := Part + 1;
          end;
       end loop;
 
       declare
          Finish_URL : constant String := Operation_URL
            (Item.Config, "upload_finish", Parent_Path, Remote_Name,
-            Parent_Path & "/" & Remote_Name, Upload_Id => To_String (Upload_Id));
+            Object_Path (Parent_Path, Remote_Name), Upload_Id => To_String (Upload_Id));
       begin
          Status := Execute_HTTP
            (Item, Http_Client.Types.POST, Finish_URL,
-            "{""parts"":" & Natural_Text (Part - 1) &
+            "{""parts"":" & Natural_Text (Plan.Part_Count) &
             ",""metadata"":" & Metadata_Envelope (Item.Crypto, Packet) &
             "}", "application/json", Response_Text, Code, Diagnostic);
          if Status = SDK_Ok then
             Diagnostic := To_Unbounded_String
-              ("uploaded Proton Drive object in" & Natural'Image (Part - 1) &
+              ("uploaded Proton Drive object in" & Natural'Image (Plan.Part_Count) &
                " chunks with metadata tag " & To_String (Packet.Authentication_Tag));
          end if;
          return Status;
@@ -2610,7 +2625,7 @@ package body Proton_Drive is
       Diagnostic  : out Unbounded_String) return SDK_Status
    is
       URL : constant String := Operation_URL
-        (Item.Config, "upload", Parent_Path, Remote_Name, Parent_Path & "/" & Remote_Name);
+        (Item.Config, "upload", Parent_Path, Remote_Name, Object_Path (Parent_Path, Remote_Name));
       File_Size : constant Ada.Directories.File_Size := Ada.Directories.Size (Local_Path);
       Plan : constant Upload_Plan := Plan_Upload (Item.Config, Interfaces.Unsigned_64 (File_Size));
       Packet : constant Metadata_Packet := Build_Metadata_Packet
@@ -2627,19 +2642,19 @@ package body Proton_Drive is
         and then Supports_Streaming_Transfer (Item.Config)
       then
          return Upload_File_In_Chunks
-           (Item, Parent_Path, Local_Path, Remote_Name, Packet, Diagnostic);
+           (Item, Plan, Parent_Path, Local_Path, Remote_Name, Packet, Diagnostic);
       elsif Plan.Requires_Chunking then
          Diagnostic := To_Unbounded_String
            ("Proton Drive upload requires chunk endpoints for files above the bounded-memory threshold");
          return SDK_Operations_Unavailable;
-      elsif Payload'Length = 0 and then File_Size > 0 then
+      elsif Ada.Directories.File_Size (Payload'Length) /= File_Size then
          Diagnostic := To_Unbounded_String ("could not read Proton Drive upload payload: " & Local_Path);
          return SDK_HTTP_Failed;
       end if;
       declare
          Tagged_Payload : constant String :=
            Streaming_Content_Block
-             (Item.Crypto, Parent_Path & "/" & Remote_Name, 1, 0, Payload);
+             (Item.Crypto, Object_Path (Parent_Path, Remote_Name), 1, 0, Payload);
       begin
          Status := Execute_HTTP
         (Item, Http_Client.Types.PUT, URL, Tagged_Payload, "application/octet-stream", Response_Text, Code,
@@ -2744,7 +2759,10 @@ package body Proton_Drive is
             if Payload'Length = 0 and then Length (Response_Text) > 0 then
                return SDK_HTTP_Failed;
             end if;
-            Write_File_Text (Local_Path, Payload);
+            if not Write_File_Text (Local_Path, Payload) then
+               Diagnostic := To_Unbounded_String ("Could not publish Proton Drive download");
+               return SDK_Invalid_Config;
+            end if;
          end;
       end if;
       return Status;
@@ -2878,7 +2896,7 @@ package body Proton_Drive is
    is
       URL : constant String := Operation_URL
         (Item.Config, "resume_upload", Parent_Path, Remote_Name,
-         Parent_Path & "/" & Remote_Name, Upload_Id => Upload_Id);
+         Object_Path (Parent_Path, Remote_Name), Upload_Id => Upload_Id);
       Response_Text : Unbounded_String;
       Code : Natural;
    begin

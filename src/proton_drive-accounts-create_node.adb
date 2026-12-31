@@ -5,7 +5,7 @@ with CryptoLib.Hashes;
 with Http_Client.Auth;
 separate (Proton_Drive.Accounts)
 function Create_Node
-  (Item : Account; Parent, Signer : PGP.Key; Parent_ID, Email, Name, Lookup, Local : String;
+  (Item : Account; Parent : PGP.Key; Signer : in out PGP.Key; Parent_ID, Email, Name, Lookup, Local : String;
    Node : in out PGP.Key; Target : Revision_Target;
    Folder, Resume : Boolean; Diagnostic : out Unbounded_String;
    Completed : in out Transfer_Report; Created_ID : access Unbounded_String := null;
@@ -135,7 +135,7 @@ is
       Checked : Unbounded_String;
    begin
       if not PGP.Open_Signed (Parent, Signer, Sealed, Checked) or else Checked /= Text
-        or else not Store_Checkpoint (Checkpoint, Sealed)
+        or else not Store_Exclusive (Checkpoint, Sealed)
       then
          raise Resume_Error;
       end if;
@@ -152,7 +152,7 @@ is
          raise Resume_Error;
       end if;
       Saved_Data := To_Unbounded_String (Project_Tools.Files.Read_Raw_File (Checkpoint));
-      if not PGP.Open_Signed (Parent, Signer, To_String (Saved_Data), Text) then
+      if not Open_Draft (Parent, Signer, To_String (Saved_Data), Text) then
          raise Resume_Error;
       end if;
       Parse (Text, Doc);
@@ -289,9 +289,11 @@ is
 
    --  Use the server's block list, including any successful upload whose
    --  acknowledgement was lost. Never sign a prefix based on server hashes alone.
-   procedure Check_Prefix (Data, Sum : String) is
+   procedure Check_Prefix (Data, Sum, Encrypted : String) is
       N : constant Natural := Next_Size;
-      function Matches (Plain : PGP.Octets) return Boolean is (Same (Plain, Chunk (1 .. N)));
+      function Matches (Plain : PGP.Octets) return Boolean is
+        (Same (Plain, Chunk (1 .. N)) and then
+           (Encrypted = "" or else PGP.Verify_Block_Signature (Node, Signer, Plain, Encrypted)));
    begin
       if N = 0 or else Read (FD, Chunk.all'Address, N) /= N
         or else not PGP.Read_Block (Content, Data, Sum, Matches'Access)
@@ -302,10 +304,66 @@ is
       CryptoLib.Secure_Wipe.Wipe (Chunk.all'Address, Chunk'Length);
    end Check_Prefix;
 
+   Width : constant Positive := Worker_Count ("WRITES", Parallel);
+   type Slot is record
+      URL, Token, Data, Error : Unbounded_String;
+      Result : SDK_Status := SDK_HTTP_Failed;
+   end record;
+   Pending : array (1 .. Width) of Slot;
+   Queued : Natural := 0;
+
+   procedure Flush is
+      procedure Post (N : Positive) is
+         S : Slot renames Pending (N);
+         Scoped : Session_Info;
+         Ignored : Unbounded_String;
+      begin
+         Scoped.Access_Token := S.Token;
+         S.Result := Send_Storage (Send_Block, Scoped, To_String (S.Data), Ignored, S.Error, To_String (S.URL));
+      exception
+         when others =>
+            S.Error := To_Unbounded_String ("Proton block upload failed");
+            S.Result := SDK_HTTP_Failed;
+      end Post;
+   begin
+      if Queued = 0 then
+         return;
+      elsif not Can_Send then
+         raise Local_Error;
+      end if;
+      Run_Workers (Queued, Post'Access);
+      for N in 1 .. Queued loop
+         if Pending (N).Result /= SDK_Ok then
+            Diagnostic := Pending (N).Error;
+            Status := Pending (N).Result;
+            raise Failed;
+         end if;
+         Pending (N) := (others => <>);
+      end loop;
+      Queued := 0;
+   end Flush;
+
+   procedure Dispatch (URL, Token, Data : String) is
+   begin
+      if not Storage_URL (URL) or else Token = "" then
+         raise Bad_Data;
+      elsif Width = 1 then
+         Call (Send_Block, URL, Data, Token);
+      else
+         Queued := Queued + 1;
+         Pending (Queued) := (To_Unbounded_String (URL), To_Unbounded_String (Token),
+                              To_Unbounded_String (Data), others => <>);
+         if Queued = Width then
+            Flush;
+         end if;
+      end if;
+   end Dispatch;
+
    procedure Send (Plain : String) is
       Wire, Enc_Sig : Unbounded_String;
       Proof : PGP.Octets := To_Bytes (To_String (Code));
-      function Matches (Data : PGP.Octets) return Boolean is (Same (Data, Plain));
+      function Matches (Data : PGP.Octets) return Boolean is
+        (Same (Data, Plain) and then PGP.Verify_Block_Signature (Node, Signer, Data, To_String (Enc_Sig)));
       procedure Post (Data : String) is
          Sum : constant String := From_Bytes (PGP.Octets (SHA256_Of (Data)));
       begin
@@ -337,7 +395,7 @@ is
                if Number (Doc, B, "Index") /= Count + 1 then
                   raise Bad_Data;
                end if;
-               Call (Send_Block, Field (Doc, B, "BareURL"), Data, Field (Doc, B, "Token"));
+               Dispatch (Field (Doc, B, "BareURL"), Field (Doc, B, "Token"), Data);
             end;
          end;
          Account_Block (Plain, Sum);
@@ -362,6 +420,24 @@ is
       end if;
    end Verify_Draft;
 
+   --  Drafts can contain gaps when concurrent requests finish out of order.
+   --  A present block is reusable only after authenticating its actual bytes.
+   package Flags is new Ada.Containers.Vectors (Positive, Boolean);
+   Accepted : Flags.Vector;
+   Verified_Hashes : Unbounded_String;
+   Gaps : Natural := 0;
+
+   procedure Skip_Missing is
+      N : constant Natural := Next_Size;
+   begin
+      if N = 0 or else Read (FD, Chunk.all'Address, N) /= N then
+         raise Resume_Error;
+      end if;
+      Account_Block (Chunk (1 .. N), [1 .. 32 => ASCII.NUL]);
+      Accepted.Append (False);
+      Gaps := Gaps + 1;
+   end Skip_Missing;
+
    procedure Transfer is
       Last : Natural;
    begin
@@ -377,8 +453,15 @@ is
             if Read (FD, Chunk.all'Address, Last) /= Last then
                raise Local_Error;
             end if;
-            Send (Chunk (1 .. Last));
+            if Count < Accepted.Last_Index and then Accepted (Count + 1) then
+               Account_Block (Chunk (1 .. Last), Slice (Verified_Hashes, Count * 32 + 1, Count * 32 + 32));
+            else
+               Send (Chunk (1 .. Last));
+            end if;
+            Advance (Total, Count, Natural ((Size + Ada.Directories.File_Size (Block_Size) - 1)
+                                            / Ada.Directories.File_Size (Block_Size)));
          end loop;
+         Flush;
       end if;
       if Read (FD, Chunk.all'Address, 1) /= 0 or else Ada.Directories.Size (Local) /= Size
         or else Ada.Directories.Modification_Time (Local) /= Modified
@@ -449,7 +532,23 @@ is
                declare
                   B : constant J.Node := Doc.Element (List, I);
                   Expected : constant String := From_Bytes (Decode_Base64 (Field (Doc, B, "Hash")));
+                  Encrypted : constant String := Block_Signature (Doc, B, Email);
+                  function Signed_Block (Plain : PGP.Octets) return Boolean is
+                    (PGP.Verify_Block_Signature (Node, Signer, Plain, Encrypted));
                begin
+                  if Recover and then not Active then
+                     declare
+                        Actual : constant Natural := Number (Doc, B, "Index");
+                     begin
+                        if Actual > Max_Manifest_Entries or else Actual > Index + 7 then
+                           raise Bad_Data;
+                        end if;
+                        while Index < Actual loop
+                           Skip_Missing;
+                           Index := Index + 1;
+                        end loop;
+                     end;
+                  end if;
                   if Number (Doc, B, "Index") /= Index or else Expected'Length /= 32
                     or else (not Recover and then Slice (Manifest, 32 * Index - 31, 32 * Index) /= Expected)
                     or else (Recover and then Total >= Size)
@@ -461,10 +560,15 @@ is
                      Expected, Index, Matches_Revision'Access, Reply, Diagnostic);
                   if Status /= SDK_Ok then
                      raise Failed;
-                  elsif Length (Reply) > Block_Size + 128 then
+                  elsif Length (Reply) > Block_Size + (PGP.Max_Wire_Size - PGP.Max_Block_Size) then
                      raise Bad_Data;
                   elsif Recover then
-                     Check_Prefix (To_String (Reply), Expected);
+                     Check_Prefix (To_String (Reply), Expected, Encrypted);
+                     Accepted.Append (True);
+                  elsif Encrypted /= "" then
+                     if not PGP.Read_Block (Content, To_String (Reply), Expected, Signed_Block'Access) then
+                        raise Bad_Data;
+                     end if;
                   elsif From_Bytes (PGP.Octets (SHA256_Of (To_String (Reply)))) /= Expected then
                      raise Bad_Data;
                   end if;
@@ -498,8 +602,11 @@ begin
       Size := Ada.Directories.Size (Local);
       Modified := Ada.Directories.Modification_Time (Local);
       Block_Size := Upload_Block_Size (Size);
-      if Block_Size = 0 then
-         Diagnostic := To_Unbounded_String ("Native upload requires a nonempty file of at most 256 GiB");
+      if Size = 0 and then Mode in Sync_File | Sync_With_Parents | Confirm_Upload then
+         --  A zero-byte file has a signed empty manifest and no block reservations.
+         Block_Size := 1;
+      elsif Block_Size = 0 then
+         Diagnostic := To_Unbounded_String ("Native upload requires a nonempty file of at most 2 TiB");
          return SDK_Invalid_Config;
       end if;
       Chunk := new String (1 .. Block_Size);
@@ -521,7 +628,7 @@ begin
    end if;
    if Recovering then
       Load_Draft;
-   elsif Mode in Inspect_Upload | Recover_Upload then
+   elsif Mode in Inspect_Upload | Recover_Upload | Confirm_Upload then
       raise Resume_Error;
    else
       Start;
@@ -533,7 +640,22 @@ begin
       Hash.Initialize_SHA1 (Digest);
       if Recovering then
          Read_Back (Recover => True);
-         Reused := Count;
+         if Mode = Confirm_Upload and then not Active then
+            raise Resume_Error;
+         end if;
+         Reused := Count - Gaps;
+         if Gaps > 0 and then Mode /= Inspect_Upload then
+            --  Rebuild the manifest in file order after validating the entire
+            --  sparse draft. No server-supplied digest can fill a hole.
+            Verified_Hashes := Manifest;
+            Manifest := Null_Unbounded_String;
+            Sizes := Null_Unbounded_String;
+            Count := 0;
+            Total := 0;
+            Hash.Initialize_SHA1 (Digest);
+            Hash.Initialize_SHA256 (Source_Hash);
+            Lseek (FD, 0, Seek_Set);
+         end if;
          if Updating and then Active /= (Target.Base = Version) then
             raise Resume_Error;
          end if;
@@ -541,7 +663,7 @@ begin
       if Saved and then not Same_Checkpoint (Checkpoint, Saved_Data) then
          raise Resume_Error;
       end if;
-      if not Active and then Mode /= Inspect_Upload then
+      if not Active and then Mode /= Inspect_Upload and then Size > 0 then
          Verify_Draft;
       end if;
       Transfer;
@@ -550,8 +672,8 @@ begin
       end if;
       if Mode = Inspect_Upload then
          Completed := (Outcome => (if Active then Commit_Inspected else Draft_Inspected),
-                       Revision_ID => Version, From_Checkpoint => True, Reused_Blocks => Count,
-                       Missing_Blocks => Natural ((Size - Total + Ada.Directories.File_Size (Block_Size) - 1)
+                       Revision_ID => Version, From_Checkpoint => True, Reused_Blocks => Reused,
+                       Missing_Blocks => Gaps + Natural ((Size - Total + Ada.Directories.File_Size (Block_Size) - 1)
                                                   / Ada.Directories.File_Size (Block_Size)), others => <>);
          Clear;
          return SDK_Ok;

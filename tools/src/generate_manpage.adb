@@ -101,6 +101,41 @@ procedure Generate_Manpage is
       ".TP" & ASCII.LF &
       ".B --password-file FILE, --password-env NAME, --password-prompt" & ASCII.LF &
       "Select the password source for encryption or encrypted restore operations." & ASCII.LF &
+      ".SH PROTON DRIVE" & ASCII.LF &
+      "Native access is experimental and needs no Proton Drive CLI. Use a private session path outside " &
+      "the source tree. Run these commands separately and answer the hidden prompts." & ASCII.LF &
+      ".nf" & ASCII.LF &
+      "backup --proton-drive-login --native USER SESSION" & ASCII.LF &
+      "backup --proton-drive-login --check-native SESSION" & ASCII.LF &
+      "backup --proton-drive-login --unlock-native SESSION" & ASCII.LF &
+      ".fi" & ASCII.LF &
+      "Login without arguments starts the external CLI flow. For unattended native access set " &
+      "BACKUP_PROTON_KEYRING_ACCOUNT or both BACKUP_PROTON_SESSION_KEY_FILE and " &
+      "BACKUP_PROTON_MAILBOX_PASSWORD_FILE." & ASCII.LF &
+      ".SS Single archives" & ASCII.LF &
+      "Use an existing ZIP and a full My Files URL. Remove --dry-run to apply the sync. " &
+      "Restore to a new path." & ASCII.LF &
+      ".nf" & ASCII.LF &
+      "URL=protondrive://my-files/backups/a.zip" & ASCII.LF &
+      "backup --sync --native SESSION --parents --remote $URL a.zip --dry-run" & ASCII.LF &
+      "backup --verify --native SESSION --remote $URL a.zip" & ASCII.LF &
+      "backup --restore-remote --native SESSION --remote $URL copy.zip" & ASCII.LF &
+      ".fi" & ASCII.LF &
+      "Use --remote-resume on transfers to keep checkpoints. Inspect a saved transfer with " &
+      "--resume-pinned after SESSION and --dry-run after the local path on --upload or --restore-remote." &
+      ASCII.LF &
+      ".SS Folder sync" & ASCII.LF &
+      "Use a separate private state directory on the same filesystem. Preview upload-only sync with" & ASCII.LF &
+      ".nf" & ASCII.LF &
+      "backup --sync-tree --native SESSION --remote protondrive://my-files/docs LOCAL STATE --dry-run" & ASCII.LF &
+      ".fi" & ASCII.LF &
+      "Add --two-way before --dry-run to include downloads. Replace --dry-run with --watch 300 to " &
+      "apply changes repeatedly. Inspect results with backup --sync-status STATE." & ASCII.LF &
+      ".PP" & ASCII.LF &
+      "See backup --help-advanced and docs/PROTON_OPERATIONS.md in the source tree for service setup, " &
+      "sharing, revision guards, Trash and session revocation." & ASCII.LF &
+      ".SH EXIT STATUS" & ASCII.LF &
+      "0 indicates success. 1 indicates failure. A failed transfer can leave partial changes." & ASCII.LF &
       ".SH FILES" & ASCII.LF &
       "Example job files are installed below share/examples/backup." & ASCII.LF &
       ".SH SEE ALSO" & ASCII.LF &

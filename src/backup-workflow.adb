@@ -1248,6 +1248,16 @@ package body Backup.Workflow is
                   end loop;
                end if;
 
+               --  The inventory may predate a manual change in My Files. Confirm
+               --  a planned skip against the signed content before reporting it.
+               if Transport_Status = Backup.Remote.Remote_Ok and then not Needs_Upload
+                 and then Length (Config.Remote_Options.Proton_Drive_Native_Session_File) > 0
+               then
+                  Transport_Status := Backup.Remote.Verify_Remote_Archive
+                    (To_String (Config.Remote_URL), To_String (Config.Output_Path),
+                     Config.Remote_Options, Upload_Report, Diagnostic);
+               end if;
+
                if Config.List_JSON and then Transport_Status = Backup.Remote.Remote_Ok then
                   Backup.Remote.Build_Sync_JSON_Report (Plan, Diagnostic);
                   Remote_Report_Emitted := True;

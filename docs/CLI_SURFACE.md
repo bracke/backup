@@ -18,7 +18,29 @@ Do not edit it directly.
 | `job` | `--run-job FILE or --create-job FILE` | `none` | job management commands are mutually exclusive with one-shot backup options |
 | `pcloud-oauth` | `--pcloud-oauth-url CLIENT_ID REDIRECT_URI` | `none` | prints a pCloud OAuth authorization URL and exits |
 | `pcloud-token` | `--pcloud-oauth-token CLIENT_ID CLIENT_SECRET CODE REDIRECT_URI [API_BASE]` | `none` | exchanges a pCloud OAuth authorization code, prints token JSON and config hints, and exits |
-| `proton-drive-login` | `--proton-drive-login SESSION_FILE USER_ADDRESS USERNAME PASSWORD_PROOF [MFA_CODE] [SESSION_LABEL] [APP_VERSION] [API_BASE]` | `none` | runs the configured Proton Drive auth provider flow, updates the session descriptor, and exits |
+| `proton-drive-login` | `--proton-drive-login [SESSION_FILE USER_ADDRESS USERNAME PASSWORD_PROOF [MFA_CODE] [SESSION_LABEL] [APP_VERSION] [API_BASE]]` | `none` | opens Proton browser login with no arguments or updates a configured provider session |
+| `proton-drive-native` | `--proton-drive-login --native USERNAME SESSION_FILE` | `none` | signs in using native SRP and saves an encrypted session and checks My Files access |
+| `proton-drive-check` | `--proton-drive-login --check-native SESSION_FILE` | `none` | checks My Files access and refreshes the saved native session when needed |
+| `proton-drive-quota` | `--proton-drive-login --quota-native SESSION_FILE` | `[ARCHIVE.zip]` | reports available storage and optionally checks the local archive size |
+| `proton-drive-logout` | `--proton-drive-login --logout-native SESSION_FILE` | `none` | revokes the saved native session and removes its file after confirmation |
+| `proton-drive-unlock` | `--proton-drive-login --unlock-native SESSION_FILE` | `none` | checks account, address, share and root keys using a mailbox password |
+| `proton-drive-list` | `--proton-drive-login --list-native SESSION_FILE` | `[--recursive] [FOLDER]` | lists verified names under My Files or a selected folder |
+| `proton-drive-history` | `--proton-drive-login --revisions-native SESSION_FILE PATH` | `none` | lists committed revision IDs, state, time and size for a file under My Files |
+| `proton-drive-download` | `--restore-remote --native SESSION_FILE [--revision ID] --remote protondrive://my-files/PATH` | `OUTPUT [--remote-resume]` | downloads a verified file to a new local path without the Proton Drive CLI |
+| `proton-drive-resume-pinned` | `--restore-remote --native SESSION_FILE --resume-pinned --remote protondrive://my-files/PATH` | `OUTPUT [--dry-run]` | resumes the saved revision or checks its cached blocks without downloading file contents |
+| `proton-drive-verify` | `--verify --native SESSION_FILE [--revision ID] --remote protondrive://my-files/PATH` | `ARCHIVE.zip` | verifies the local ZIP and compares its bytes with the selected Proton Drive revision |
+| `proton-drive-recover-upload` | `--upload --native SESSION_FILE --resume-pinned --remote protondrive://my-files/PATH` | `ARCHIVE.zip [--dry-run]` | resumes an upload checkpoint or inspects accepted blocks without writing to Drive |
+| `proton-drive-upload` | `--upload --native SESSION_FILE [--parents] --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | uploads an existing archive or creates and verifies a new ZIP from input paths |
+| `proton-drive-sync` | `--sync --native SESSION_FILE [--parents] --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | creates one file or adds a revision only when the verified ZIP differs |
+| `proton-drive-sync-preview` | `--sync --native SESSION_FILE [--parents] --remote protondrive://my-files/PATH` | `ARCHIVE.zip --dry-run` | checks a local ZIP and previews sync without changing Drive files |
+| `proton-drive-sync-missing` | `--sync --native SESSION_FILE --if-missing [--parents] --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | syncs only to a new file and stops on a name conflict |
+| `proton-drive-sync-guard` | `--sync --native SESSION_FILE --if-revision ID --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | syncs only if the expected revision is active |
+| `proton-drive-tree` | `--sync-tree --native SESSION_FILE --remote protondrive://my-files/FOLDER` | `LOCAL_DIR STATE_DIR [--two-way] [--dry-run / --watch SECONDS]` | incremental folder sync with conflict detection |
+| `proton-drive-revision` | `--upload --native SESSION_FILE --new-revision [--if-revision ID] --remote protondrive://my-files/PATH` | `ARCHIVE.zip [INPUT...] [--remote-resume]` | adds a revision to an existing file and stops on a conflict |
+| `proton-drive-folder` | `--proton-drive-login --mkdir-native SESSION_FILE [--parents] PATH` | `none` | creates a folder or ensures a complete folder path under My Files |
+| `proton-drive-move` | `--proton-drive-login --move-native SESSION_FILE SOURCE DEST` | `none` | renames or moves a file under My Files |
+| `proton-drive-untrash` | `--proton-drive-login --untrash-native SESSION_FILE LINK_ID` | `none` | recovers an item from Trash |
+| `proton-drive-trash` | `--proton-drive-login --trash-native SESSION_FILE [--if-revision ID] PATH [--dry-run]` | `none` | previews or moves a file under My Files to Trash |
 | `pcloud-clean-temp` | `--pcloud-clean-temp --remote URL` | `none` | deletes stale backup-managed pCloud temporary upload objects and exits |
 | `pcloud-check` | `--pcloud-check --remote URL` | `none` | checks pCloud auth, account region, quota metadata, and configured namespace |
 
@@ -84,6 +106,6 @@ Do not edit it directly.
 | `--json-errors` | `none` |  | Emit JSON errors |
 | `--pcloud-oauth-url` | `text` |  | Print pCloud OAuth authorization URL |
 | `--pcloud-oauth-token` | `text` |  | Exchange pCloud OAuth code for token JSON and config hints |
-| `--proton-drive-login` | `text` |  | Run Proton Drive auth provider flow and update session descriptor |
+| `--proton-drive-login` | `text` |  | Sign in with the official Proton Drive CLI or update a provider session |
 | `--pcloud-clean-temp` | `none` |  | Delete stale pCloud temporary upload objects |
 | `--pcloud-check` | `none` |  | Check pCloud token, region, quota, and namespace |

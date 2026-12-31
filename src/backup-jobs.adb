@@ -679,6 +679,12 @@ package body Backup.Jobs is
          else
             Job.Remote_Options.Upload_Behavior := Backup.Remote.Upload_Atomic;
          end if;
+      elsif Key = "remote_proton_drive_native_session_file" then
+         if Value = "" then
+            Diagnostic := To_Unbounded_String ("Expected a native Proton session file");
+            return False;
+         end if;
+         Job.Remote_Options.Proton_Drive_Native_Session_File := To_Unbounded_String (Value);
       elsif Key = "remote_http_bearer_token" then
          Job.Remote_Options.HTTP_Auth := Backup.Remote.HTTP_Auth_Bearer;
          Job.Remote_Options.HTTP_Bearer_Token := To_Unbounded_String (Value);

@@ -42,8 +42,12 @@ project_tools = "*"
 [[depends-on]]
 hostkit = "*"
 
+[[depends-on]]
+jsonlib = "*"
+
 [[pins]]
 hostkit = { path = "../hostkit" }
+jsonlib = { path = "../jsonlib" }
 zlib = { path = "../zlib" }
 ssh_lib = { path = "../sshlib" }
 cryptolib = { path = "../cryptolib" }

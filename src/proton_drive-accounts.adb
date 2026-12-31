@@ -1,0 +1,2106 @@
+with Ada.Containers.Indefinite_Ordered_Sets;
+with Ada.Containers.Vectors;
+with Ada.Strings.Fixed;
+with Ada.Environment_Variables;
+with Hostkit.Descriptors;
+with Backup.Platform;
+with CryptoLib.Argon2;
+with CryptoLib.ChaCha20_Poly1305;
+with CryptoLib.Errors;
+with CryptoLib.Secure_Wipe;
+with GNAT.OS_Lib;
+with Hostkit.Fs;
+with Hostkit.Locks;
+with Http_Client.Clients;
+with Http_Client.Errors;
+with Http_Client.Retry;
+with Http_Client.Requests;
+with Http_Client.Request_Bodies;
+with Http_Client.Responses;
+with Http_Client.Response_Streams;
+with Http_Client.Types;
+with Http_Client.URI;
+with Jsonlib.Documents;
+with Jsonlib.Errors;
+with Jsonlib.Parsers;
+with Project_Tools.Files;
+with Proton_Drive.SRP;
+with Proton_Drive.OpenPGP;
+
+package body Proton_Drive.Accounts is
+   use Ada.Strings.Unbounded;
+   use type Ada.Directories.File_Size;
+   use type CryptoLib.Errors.Status;
+   use type Http_Client.Errors.Result_Status;
+   use type Jsonlib.Documents.Value_Kind;
+   package J renames Jsonlib.Documents;
+   Invalid_Response : exception;
+
+   function Variable (Kind : Credential_Kind) return String is
+     (case Kind is
+         when Session_Key => "BACKUP_PROTON_SESSION_KEY_FILE",
+         when Mailbox => "BACKUP_PROTON_MAILBOX_PASSWORD_FILE");
+
+   function Configured (Kind : Credential_Kind) return Boolean is
+     (Ada.Environment_Variables.Exists (Variable (Kind)));
+
+   function Credential (Kind : Credential_Kind) return String is
+      package Handles renames Hostkit.Descriptors;
+      package Meta renames Hostkit.Metadata;
+      use type Meta.Entry_Identity;
+      use type Meta.Entry_Revision;
+      use type Ada.Directories.File_Kind;
+      use type Ada.Streams.Stream_Element_Offset;
+      Path : constant String := Ada.Environment_Variables.Value (Variable (Kind), "");
+      Input : Handles.Descriptor := Handles.Invalid;
+      Buffer : Ada.Streams.Stream_Element_Array (1 .. 1_026);
+      Last : Ada.Streams.Stream_Element_Offset := 0;
+      Next : Ada.Streams.Stream_Element_Offset;
+      Revision : Meta.Entry_Revision;
+      procedure Clear is
+      begin
+         Handles.Close (Input);
+         CryptoLib.Secure_Wipe.Wipe (Buffer'Address, Buffer'Length);
+      end Clear;
+   begin
+      if Path = "" or else Hostkit.Fs.Is_Link (Path)
+        or else Ada.Directories.Kind (Path) /= Ada.Directories.Ordinary_File
+        or else not Meta.Private_To_Current_User (Path)
+        or else not Handles.Open_File (Path, Handles.Open_Read, Input)
+        or else not Handles.Identity_Of (Input).Available
+        or else Handles.Identity_Of (Input) /= Meta.Entry_Identity_Of (Path)
+      then
+         raise Credential_Error;
+      end if;
+      Revision := Meta.Entry_Revision_Of (Path);
+      while Last < Buffer'Last loop
+         case Handles.Read (Input, Buffer (Last + 1 .. Buffer'Last), Next) is
+            when Handles.Transfer_End_Of_File => exit;
+            when Handles.Transfer_Ok =>
+               if Next <= Last then
+                  raise Credential_Error;
+               end if;
+               Last := Next;
+            when Handles.Transfer_Interrupted => null;
+            when others => raise Credential_Error;
+         end case;
+      end loop;
+      if not Revision.Available or else Meta.Entry_Revision_Of (Path) /= Revision
+        or else Handles.Identity_Of (Input) /= Meta.Entry_Identity_Of (Path)
+        or else not Meta.Private_To_Current_User (Path)
+      then
+         raise Credential_Error;
+      end if;
+      if Last > 0 and then Character'Val (Buffer (Last)) = ASCII.LF then
+         Last := Last - 1;
+         if Last > 0 and then Character'Val (Buffer (Last)) = ASCII.CR then
+            Last := Last - 1;
+         end if;
+      end if;
+      if Last not in 1 .. 1_023
+        or else (for some B of Buffer (1 .. Last) => Character'Val (B) in ASCII.NUL | ASCII.LF | ASCII.CR)
+      then
+         raise Credential_Error;
+      end if;
+      return Result : constant String := From_Bytes (Buffer (1 .. Last)) do
+         Clear;
+      end return;
+   exception
+      when others =>
+         Clear;
+         raise Credential_Error;
+   end Credential;
+
+   function Upload_Block_Size (Size : Ada.Directories.File_Size) return Natural is
+      Legacy_Size : constant := 256 * 1024;
+   begin
+      --  Resume checkpoints bind the archive digest. Keep the original
+      --  block layout for all sizes supported before large-file uploads.
+      if Size in 1 .. Legacy_Size * 16_384 then
+         return Legacy_Size;
+      elsif Size in 1 .. Proton_Drive.OpenPGP.Max_Block_Size * Max_Manifest_Entries then
+         return Proton_Drive.OpenPGP.Max_Block_Size;
+      end if;
+      return 0;
+   end Upload_Block_Size;
+
+   type Block_Producer is limited new Http_Client.Request_Bodies.Body_Producer with record
+      Data : Unbounded_String;
+      Position : Natural := 0;
+   end record;
+
+   overriding function Read_Some
+     (Item : in out Block_Producer; Buffer : out String; Count : out Natural) return Http_Client.Errors.Result_Status;
+   overriding function Reset (Item : in out Block_Producer) return Http_Client.Errors.Result_Status;
+
+   overriding function Read_Some
+     (Item : in out Block_Producer; Buffer : out String; Count : out Natural) return Http_Client.Errors.Result_Status
+   is
+   begin
+      Count := Natural'Min (Buffer'Length, Length (Item.Data) - Item.Position);
+      if Count > 0 then
+         Buffer (Buffer'First .. Buffer'First + Count - 1) :=
+           Slice (Item.Data, Item.Position + 1, Item.Position + Count);
+         Item.Position := Item.Position + Count;
+      end if;
+      return Http_Client.Errors.Ok;
+   end Read_Some;
+
+   overriding function Reset (Item : in out Block_Producer) return Http_Client.Errors.Result_Status is
+   begin
+      Item.Position := 0;
+      return Http_Client.Errors.Ok;
+   end Reset;
+
+   function Storage_URL (URL : String) return Boolean is
+      Target : Http_Client.URI.URI_Reference;
+   begin
+      if Http_Client.URI.Parse (URL, Target) /= Http_Client.Errors.Ok then
+         return False;
+      end if;
+      declare
+         Host : constant String := Http_Client.URI.Host (Target);
+         Suffix : constant String := "-storage.proton.me";
+      begin
+         return Ada.Strings.Fixed.Index (URL, "https://" & Host & "/") = URL'First
+           and then (for all C of Host => C in 'a' .. 'z' | '0' .. '9' | '-' | '.')
+           and then (Host = "storage.proton.me"
+                     or else (Host'Length > Suffix'Length
+                              and then Host (Host'Last - Suffix'Length + 1 .. Host'Last) = Suffix));
+      end;
+   end Storage_URL;
+
+   subtype Transient_Status is Natural with Static_Predicate => Transient_Status in 429 | 502 | 503 | 504;
+
+   function Execute_With_Retry
+     (Operation : Endpoint;
+      Attempt : not null access function
+        (Code : out Natural; Fields : out Http_Client.Headers.Header_List) return SDK_Status;
+      Wait : not null access procedure (Seconds : Duration)) return SDK_Status
+   is
+      use Http_Client;
+      Options : constant Retry.Retry_Options :=
+        (Respect_Retry_After => True, Maximum_Retry_After => 0, others => <>);
+      Code, Pause : Natural;
+      Fields : Headers.Header_List;
+      Result : SDK_Status;
+   begin
+      for Number in 1 .. 3 loop
+         Result := Attempt (Code, Fields);
+         --  Links is a read-only metadata lookup sent as a POST.
+         exit when Number = 3 or else Operation not in My_Files | User_Keys | Key_Salts | Address_Keys
+           | Children | Links | Revision | Storage | Verification
+           or else Result not in SDK_HTTP_Failed | SDK_Rate_Limited
+           or else Code not in Transient_Status;
+         Pause := 0;
+         if Headers.Contains (Fields, "Retry-After") then
+            --  Never shorten a server's requested delay. Leave long waits
+            --  and unsupported or conflicting headers to the caller.
+            exit when Headers.Count (Fields, "Retry-After") /= 1
+              or else not Retry.Retry_After_Delay (Headers.Get (Fields, "Retry-After"), Options, Pause)
+              or else Pause > 10_000;
+         end if;
+         Wait (Duration (Natural'Max (Number, Pause / 1_000)));
+      end loop;
+      return Result;
+   end Execute_With_Retry;
+
+   function Send_Once
+     (Operation : Endpoint;
+      Session : Session_Info;
+      Payload : String;
+      Response : out Unbounded_String;
+      Diagnostic : out Unbounded_String;
+      Resource : String; Code : out Natural; Fields : out Http_Client.Headers.Header_List) return SDK_Status
+   is
+      use Http_Client;
+      Path : constant String :=
+        (case Operation is
+            when Challenge => "/core/v4/auth/info",
+            when Authenticate | Sign_Out => "/core/v4/auth",
+            when Two_Factor => "/core/v4/auth/2fa",
+            when Rotate => "/auth/refresh",
+            when User_Keys => "/core/v4/users",
+            when Key_Salts => "/core/v4/keys/salts",
+            when Address_Keys => "/core/v4/addresses",
+            when Children | Links | Revision | Draft | Folder_Create | Verification | Commit | Trash_Link |
+                 Revision_Draft | Rename_Link | Restore_Link =>
+               "/drive/v2/volumes/" & Resource,
+            when Storage | Send_Block => Resource,
+            when Move_Link => "/drive/volumes/" & Resource,
+            when Reserve_Block => "/drive/blocks",
+            when My_Files => "/drive/v2/shares/my-files");
+      Method : constant Types.Method_Name :=
+        (case Operation is
+            when Sign_Out => Types.DELETE, when Commit | Rename_Link | Move_Link | Restore_Link => Types.PUT,
+            when My_Files .. Children | Revision | Storage | Verification => Types.GET,
+            when others => Types.POST);
+      Target : URI.URI_Reference;
+      H : Headers.Header_List := Headers.Empty;
+      Req : Requests.Request;
+      Reply : Responses.Response;
+      Options : Clients.Execution_Options := Clients.Default_Execution_Options;
+      Multipart : aliased Block_Producer;
+
+      procedure Header (Key, Value : String) is
+      begin
+         if Headers.Set (H, Key, Value) /= Errors.Ok then
+            raise Invalid_Response;
+         end if;
+      end Header;
+
+      function Read_Storage return SDK_Status is
+         package Streams renames Response_Streams;
+         Stream : Streams.Streaming_Response;
+         Buffer : String (1 .. 32_768);
+         Last : Natural;
+         Result : SDK_Status := SDK_HTTP_Failed;
+         Ignored : Errors.Result_Status;
+         pragma Unreferenced (Ignored);
+      begin
+         if Clients.Execute_Stream (Req, Stream, Options) /= Errors.Ok then
+            Ignored := Streams.Close (Stream);
+            return SDK_HTTP_Failed;
+         end if;
+         Code := Natural (Streams.Status_Code (Stream));
+         if Code = 200 then
+            while not Streams.End_Of_Body (Stream) loop
+               if Streams.Read_Some (Stream, Buffer, Last) /= Errors.Ok
+                 or else Length (Response) + Last > Proton_Drive.OpenPGP.Max_Wire_Size
+                 or else (Last = 0 and then not Streams.End_Of_Body (Stream))
+               then
+                  Ignored := Streams.Close (Stream);
+                  return SDK_HTTP_Failed;
+               end if;
+               Append (Response, Buffer (1 .. Last));
+            end loop;
+            Result := SDK_Ok;
+            Diagnostic := Null_Unbounded_String;
+         elsif Code in 401 | 403 then
+            Diagnostic := To_Unbounded_String ("Proton storage token rejected");
+            Result := SDK_Provider_Missing;
+         elsif Code in Transient_Status then
+            Fields := Streams.Headers (Stream);
+            if Code = 429 then
+               Diagnostic := To_Unbounded_String ("Proton storage rate limit reached. Retry later");
+               Result := SDK_Rate_Limited;
+            else
+               Diagnostic := To_Unbounded_String ("Proton storage returned HTTP" & Code'Image);
+            end if;
+         end if;
+         Ignored := Streams.Close (Stream);
+         return Result;
+      exception
+         when others =>
+            Ignored := Streams.Close (Stream);
+            raise;
+      end Read_Storage;
+   begin
+      Code := 0;
+      Fields := Headers.Empty;
+      Response := Null_Unbounded_String;
+      Diagnostic := To_Unbounded_String ("Proton HTTPS request failed");
+      Options.Max_Response_Size := (if Operation = Storage then Proton_Drive.OpenPGP.Max_Wire_Size else 1_048_576);
+      Options.Max_Body_Size := Options.Max_Response_Size;
+      if Operation = Storage then
+         Header ("pm-storage-token", Payload);
+      elsif Operation = Send_Block then
+         declare
+            Boundary : constant String := "backup-" & SHA256_Hex (Payload) (1 .. 40);
+            CRLF : constant String := ASCII.CR & ASCII.LF;
+         begin
+            Header ("pm-storage-token", To_String (Session.Access_Token));
+            Header ("Content-Type", "multipart/form-data; boundary=" & Boundary);
+            Multipart.Data := To_Unbounded_String
+              ("--" & Boundary & CRLF & "Content-Disposition: form-data; name=""Block""; filename=""blob"""
+               & CRLF & "Content-Type: application/octet-stream" & CRLF & CRLF);
+            Append (Multipart.Data, Payload);
+            Append (Multipart.Data, CRLF & "--" & Boundary & "--" & CRLF);
+         end;
+      else
+         Header ("x-pm-appversion", "external-drive-backup@0.1.0-alpha");
+         Header ("Accept", "application/vnd.protonmail.v1+json");
+         Header ("Content-Type", "application/json");
+      end if;
+      if Operation not in Challenge | Authenticate | Storage | Send_Block then
+         Header ("x-pm-uid", To_String (Session.UID));
+         if Operation /= Rotate then
+            Header ("Authorization", "Bearer " & To_String (Session.Access_Token));
+         end if;
+      end if;
+      --  Execute performs one request with peer verification and no redirect.
+      if URI.Parse ((if Operation in Storage | Send_Block then Path else "https://drive-api.proton.me" & Path),
+                    Target) /= Errors.Ok
+        or else Requests.Create (Method, Target, Req, H,
+           (if Operation in Storage | Send_Block then "" else Payload)) /= Errors.Ok
+        --  Execute consumes the producer synchronously within this scope.
+        or else (Operation = Send_Block and then Requests.Set_Body
+          (Req, Request_Bodies.From_Fixed_Length_Stream
+             (Multipart'Unchecked_Access, Length (Multipart.Data), Replayable => False)) /= Errors.Ok)
+      then
+         return SDK_HTTP_Failed;
+      elsif Operation = Storage then
+         return Read_Storage;
+      elsif Clients.Execute (Clients.Create, Req, Reply, Options) /= Errors.Ok then
+         return SDK_HTTP_Failed;
+      end if;
+      Code := Natural (Responses.Status_Code (Reply));
+      if Code in Transient_Status then
+         Fields := Responses.Headers (Reply);
+      end if;
+      if Code = 409 and then Operation = Revision_Draft then
+         Diagnostic := To_Unbounded_String ("Proton file changed or has a draft. Check My Files before retrying");
+         return SDK_HTTP_Failed;
+      elsif Code = 401 then
+         Diagnostic := To_Unbounded_String ("Proton session expired or authentication rejected");
+         return SDK_Provider_Missing;
+      elsif Code = 429 then
+         Diagnostic := To_Unbounded_String ("Proton rate limit reached. Retry later");
+         return SDK_Rate_Limited;
+      elsif Code not in 200 .. 299 then
+         Diagnostic := To_Unbounded_String ("Proton rejected " & Operation'Image & " with HTTP" & Code'Image);
+         return SDK_HTTP_Failed;
+      end if;
+      Response := To_Unbounded_String (Responses.Response_Body (Reply));
+      Diagnostic := Null_Unbounded_String;
+      return SDK_Ok;
+   exception
+      when others =>
+         Code := 0;
+         Diagnostic := To_Unbounded_String ("Proton request failed without a usable response");
+         return SDK_HTTP_Failed;
+   end Send_Once;
+
+   function Send
+     (Operation : Endpoint; Session : Session_Info; Payload : String;
+      Response, Diagnostic : out Unbounded_String; Resource : String := "") return SDK_Status
+   is
+      function Attempt (Code : out Natural; Fields : out Http_Client.Headers.Header_List) return SDK_Status is
+        (Send_Once (Operation, Session, Payload, Response, Diagnostic, Resource, Code, Fields));
+
+      procedure Wait (Seconds : Duration) is
+      begin
+         delay Seconds;
+      end Wait;
+   begin
+      return Execute_With_Retry (Operation, Attempt'Access, Wait'Access);
+   end Send;
+
+   function Member (Doc : J.Document; Object : J.Node; Name : String) return J.Node is
+   begin
+      if not J.Is_Present (Object) or else Doc.Kind (Object) /= J.Object_Value then
+         raise Invalid_Response;
+      end if;
+      return Doc.Member (Object, Name);
+   end Member;
+
+   function Field (Doc : J.Document; Object : J.Node; Name : String) return String is
+      N : constant J.Node := Member (Doc, Object, Name);
+   begin
+      if not J.Is_Present (N) or else Doc.Kind (N) /= J.String_Value then
+         raise Invalid_Response;
+      end if;
+      declare
+         Value : constant String := Doc.As_String (N);
+      begin
+         if Value'Length not in 1 .. 8192
+           or else (Name /= "Modulus" and then (for some C of Value => C <= ' ' or else C = ASCII.DEL))
+         then
+            raise Invalid_Response;
+         end if;
+         return Value;
+      end;
+   end Field;
+
+   function Number (Doc : J.Document; Object : J.Node; Name : String) return Natural is
+      N : constant J.Node := Member (Doc, Object, Name);
+   begin
+      if not J.Is_Present (N) or else Doc.Kind (N) /= J.Integer_Value then
+         raise Invalid_Response;
+      end if;
+      return Natural (Doc.As_Integer (N));
+   end Number;
+
+   procedure Parse (Data : Unbounded_String; Doc : in out J.Document; Expected : Natural := 1000) is
+      Error : Jsonlib.Errors.Error_Info;
+   begin
+      Jsonlib.Parsers.Parse (To_String (Data), Doc, Error);
+      if Jsonlib.Errors.Failed (Error) or else Number (Doc, Doc.Root, "Code") /= Expected then
+         raise Invalid_Response;
+      end if;
+   end Parse;
+
+   procedure Tokens (Doc : J.Document; Session : in out Session_Info; Optional : Boolean := False) is
+      Value : Session_Info := Session;
+   begin
+      if not Optional or else Doc.Has_Member (Doc.Root, "AccessToken") then
+         Value.Access_Token := To_Unbounded_String (Field (Doc, Doc.Root, "AccessToken"));
+      end if;
+      if not Optional or else Doc.Has_Member (Doc.Root, "RefreshToken") then
+         Value.Refresh_Token := To_Unbounded_String (Field (Doc, Doc.Root, "RefreshToken"));
+      end if;
+      if Doc.Has_Member (Doc.Root, "UID") and then Field (Doc, Doc.Root, "UID") /= Value.UID then
+         raise Invalid_Response;
+      end if;
+      Session := Value;
+   end Tokens;
+   package PGP renames Proton_Drive.OpenPGP;
+   Unsupported : exception;
+   function Armor (Doc : J.Document; Object : J.Node; Name : String) return String is
+      Value : constant J.Node := Member (Doc, Object, Name);
+   begin
+      if not J.Is_Present (Value) or else Doc.Kind (Value) /= J.String_Value then
+         raise Unsupported;
+      end if;
+      return Doc.As_String (Value);
+   end Armor;
+   function Valid_Revision_ID (Value : String) return Boolean is
+     (Value'Length in 1 .. 512 and then
+        (for all C of Value => C in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '='));
+
+   function Safe_ID (Value : String) return Boolean renames Valid_Revision_ID;
+
+   --  Publish a complete encrypted checkpoint without replacing another file.
+   function Store_Checkpoint (Path, Sealed : String) return Boolean is
+      use GNAT.OS_Lib;
+      Temp : constant String := Path & ".new";
+      Output : File_Descriptor := Invalid_FD;
+      Created, OK : Boolean := False;
+   begin
+      Output := Create_New_File (Temp, Binary);
+      Created := Output /= Invalid_FD;
+      if not Created then
+         return False;
+      end if;
+      OK := Backup.Platform.Set_Permissions (Temp, 8#600#)
+        and then Write (Output, Sealed'Address, Sealed'Length) = Sealed'Length;
+      declare
+         Closed : Boolean;
+      begin
+         Close (Output, Closed);
+         Output := Invalid_FD;
+         OK := OK and then Closed;
+      end;
+      if OK and then Hostkit.Fs.Move_Exclusive (Temp, Path) then
+         return True;
+      end if;
+      Delete_File (Temp, OK);
+      return False;
+   exception
+      when others =>
+         if Output /= Invalid_FD then
+            Close (Output);
+         end if;
+         if Created then
+            Delete_File (Temp, OK);
+         end if;
+         return False;
+   end Store_Checkpoint;
+
+   function Same_Checkpoint (Path : String; Saved : Unbounded_String) return Boolean is
+      use type Ada.Directories.File_Kind;
+   begin
+      return not Hostkit.Fs.Is_Link (Path)
+        and then Ada.Directories.Kind (Path) = Ada.Directories.Ordinary_File
+        and then Ada.Directories.Size (Path) = Ada.Directories.File_Size (Length (Saved))
+        and then Project_Tools.Files.Read_Raw_File (Path) = Saved;
+   exception
+      when others => return False;
+   end Same_Checkpoint;
+
+   --  Only called after verification and publication. Cleanup failure must
+   --  not hide the confirmed revision or trigger another upload.
+   function Remove_Checkpoint (Path : String; Saved : Unbounded_String) return Boolean is
+   begin
+      return Same_Checkpoint (Path, Saved) and then Hostkit.Fs.Delete_File (Path);
+   exception
+      when others => return False;
+   end Remove_Checkpoint;
+
+   generic
+      with function Exchange
+        (Operation : Endpoint; Session : Session_Info; Payload : String;
+         Response, Diagnostic : out Unbounded_String; Resource : String := "") return SDK_Status;
+   function Read_Storage_Block
+     (Session : Session_Info; Resource, URL, Token, Digest : String; Index : Positive;
+      Matches : not null access function (Source : J.Document; Rev : J.Node) return Boolean;
+      Reply, Diagnostic : out Unbounded_String; Renew : Boolean := False) return SDK_Status;
+
+   function Read_Storage_Block
+     (Session : Session_Info; Resource, URL, Token, Digest : String; Index : Positive;
+      Matches : not null access function (Source : J.Document; Rev : J.Node) return Boolean;
+      Reply, Diagnostic : out Unbounded_String; Renew : Boolean := False) return SDK_Status is
+      --  Keep the caller's manifest page intact when renewing one block.
+      Page : J.Document;
+      Result : SDK_Status;
+   begin
+      if not Storage_URL (URL) then
+         raise Invalid_Response;
+      end if;
+      if not Renew then
+         Result := Exchange (Storage, (others => <>), Token, Reply, Diagnostic, URL);
+         if Result /= SDK_Provider_Missing then
+            return Result;
+         end if;
+      end if;
+      Result := Exchange
+        (Revision, Session, "", Reply, Diagnostic, Resource & "?PageSize=1&FromBlockIndex="
+         & Ada.Strings.Fixed.Trim (Index'Image, Ada.Strings.Both));
+      if Result /= SDK_Ok then
+         return Result;
+      end if;
+      Parse (Reply, Page);
+      declare
+         Rev : constant J.Node := Member (Page, Page.Root, "Revision");
+         List : constant J.Node := Member (Page, Rev, "Blocks");
+      begin
+         if not Matches (Page, Rev) or else not J.Is_Present (List)
+           or else Page.Kind (List) /= J.Array_Value or else Page.Length (List) /= 1
+         then
+            raise Invalid_Response;
+         end if;
+         declare
+            Fresh : constant J.Node := Page.Element (List, 1);
+            New_URL : constant String := Field (Page, Fresh, "BareURL");
+         begin
+            if not Storage_URL (New_URL) or else Number (Page, Fresh, "Index") /= Index
+              or else From_Bytes (Decode_Base64 (Field (Page, Fresh, "Hash"))) /= Digest
+            then
+               raise Invalid_Response;
+            end if;
+            return Exchange (Storage, (others => <>), Field (Page, Fresh, "Token"), Reply, Diagnostic, New_URL);
+         end;
+      end;
+   end Read_Storage_Block;
+
+   generic
+      with function Exchange
+        (Operation : Endpoint; Session : Session_Info; Payload : String;
+         Response, Diagnostic : out Unbounded_String; Resource : String := "") return SDK_Status;
+      Parallel : Boolean;
+   function Download
+     (Doc : J.Document; File : J.Node; Node, Address_Key : PGP.Key;
+      ID, Email, Destination, Revision_ID : String; Item : Account;
+      Resume : Boolean; Action : Drive_Action; Diagnostic : out Unbounded_String;
+      Completed : in out Transfer_Report) return SDK_Status;
+
+   function Download
+     (Doc : J.Document; File : J.Node; Node, Address_Key : PGP.Key;
+      ID, Email, Destination, Revision_ID : String; Item : Account;
+      Resume : Boolean; Action : Drive_Action; Diagnostic : out Unbounded_String;
+      Completed : in out Transfer_Report) return SDK_Status is separate;
+
+   function Valid_Name (Name : String) return Boolean is
+     (Name'Length in 1 .. 255 and then Name not in "." | ".."
+      and then Name (Name'First) /= ' ' and then Name (Name'Last) /= ' '
+      and then (for all C of Name => C >= ' ' and then C not in ASCII.DEL | '/' | '\' | ':' | '*' | '?' | '"' |
+                '<' | '>' | '|'));
+
+   --  Check every component before creating the first missing folder.
+   function Valid_Creation_Path (Path : String) return Boolean is
+      Start : Positive := Path'First;
+      Depth : Positive := 1;
+   begin
+      for I in Path'Range loop
+         if Path (I) = '/' then
+            if Depth >= 64 or else not Valid_Name (Path (Start .. I - 1)) then
+               return False;
+            end if;
+            Depth := Depth + 1;
+            Start := I + 1;
+         end if;
+      end loop;
+      return Valid_Name (Path (Start .. Path'Last));
+   end Valid_Creation_Path;
+
+   function Inspect_Archive (Path : String) return Archive_State is
+      use type Ada.Directories.File_Kind;
+      State : Archive_State;
+   begin
+      if Path = "" or else Hostkit.Fs.Is_Link (Path)
+        or else Ada.Directories.Kind (Path) /= Ada.Directories.Ordinary_File
+      then
+         return No_Archive;
+      end if;
+      State := (Hostkit.Metadata.Entry_Identity_Of (Path), Hostkit.Metadata.Entry_Revision_Of (Path));
+      return (if State.Identity.Available and then State.Revision.Available then State else No_Archive);
+   exception
+      when Ada.Directories.Name_Error | Ada.Directories.Use_Error => return No_Archive;
+   end Inspect_Archive;
+
+   function Readable_Archive (Path : String) return Boolean is
+      use GNAT.OS_Lib;
+      use type Ada.Directories.File_Kind;
+      FD : File_Descriptor;
+   begin
+      if Path = "" or else Hostkit.Fs.Is_Link (Path)
+        or else Ada.Directories.Kind (Path) /= Ada.Directories.Ordinary_File
+        or else Upload_Block_Size (Ada.Directories.Size (Path)) = 0
+      then
+         return False;
+      end if;
+      FD := Open_Read (Path, Binary);
+      if FD = Invalid_FD then
+         return False;
+      end if;
+      Close (FD);
+      return True;
+   exception
+      when Ada.Directories.Name_Error | Ada.Directories.Use_Error =>
+         return False;
+   end Readable_Archive;
+
+   function Available (Space : Quota_Info) return Long_Long_Integer is
+     (Long_Long_Integer'Max (0, Space.Limit - Space.Used));
+
+   function Fits (Space : Quota_Info; Size : Ada.Directories.File_Size) return Boolean is
+     (Size > 0 and then Long_Long_Integer (Size) <= Available (Space));
+
+   --  Proton's split-storage accounts have a separate Drive allowance.
+   --  Total usage on a shared plan includes products other than Drive.
+   function Read_Quota (Doc : J.Document; User : J.Node; Space : out Quota_Info) return Boolean is
+      Split : constant Boolean := Doc.Has_Member (User, "MaxBaseSpace");
+      Used : constant J.Node := Member (Doc, User, (if Split then "UsedDriveSpace" else "UsedSpace"));
+      Limit : constant J.Node := Member (Doc, User, (if Split then "MaxDriveSpace" else "MaxSpace"));
+   begin
+      Space := (others => <>);
+      if not J.Is_Present (Used) or else Doc.Kind (Used) /= J.Integer_Value
+        or else not J.Is_Present (Limit) or else Doc.Kind (Limit) /= J.Integer_Value
+        or else Doc.As_Integer (Used) < 0 or else Doc.As_Integer (Limit) < 0
+      then
+         return False;
+      end if;
+      Space := (Split, Doc.As_Integer (Used), Doc.As_Integer (Limit));
+      return True;
+   end Read_Quota;
+
+   type Revision_Target is record
+      ID, Base, Packet, Signature, Required_Base : Unbounded_String;
+   end record;
+
+   generic
+      with function Exchange
+        (Operation : Endpoint; Session : Session_Info; Payload : String;
+         Response, Diagnostic : out Unbounded_String; Resource : String := "") return SDK_Status;
+   function Create_Node
+     (Item : Account; Parent, Signer : PGP.Key; Parent_ID, Email, Name, Lookup, Local : String;
+      Node : in out PGP.Key; Target : Revision_Target;
+      Folder, Resume : Boolean; Diagnostic : out Unbounded_String;
+      Completed : in out Transfer_Report; Created_ID : access Unbounded_String := null;
+      Mode : Drive_Action := Upload) return SDK_Status;
+
+   function Create_Node
+     (Item : Account; Parent, Signer : PGP.Key; Parent_ID, Email, Name, Lookup, Local : String;
+      Node : in out PGP.Key; Target : Revision_Target;
+      Folder, Resume : Boolean; Diagnostic : out Unbounded_String;
+      Completed : in out Transfer_Report; Created_ID : access Unbounded_String := null;
+      Mode : Drive_Action := Upload) return SDK_Status is separate;
+
+   --  Serialize native session replacements and removals. A delayed request
+   --  must not replace or delete a different session saved at the same path.
+   function Update_Session (Path, Temp : String; Expected : Unbounded_String) return Boolean is
+      use type Ada.Directories.File_Kind;
+      use type Hostkit.Locks.Lock_Outcome;
+      Guard : Hostkit.Locks.Lock;
+      Lock_Path : constant String := Path & ".lock";
+      OK : Boolean := False;
+   begin
+      if Length (Expected) = 0 or else Hostkit.Fs.Is_Link (Lock_Path)
+        or else (Ada.Directories.Exists (Lock_Path)
+                 and then Ada.Directories.Kind (Lock_Path) /= Ada.Directories.Ordinary_File)
+        or else Hostkit.Locks.Acquire (Lock_Path, Hostkit.Locks.Lock_Exclusive, False, Guard) /= Hostkit.Locks.Lock_Ok
+      then
+         return False;
+      end if;
+      if not Hostkit.Fs.Is_Link (Path) and then Ada.Directories.Kind (Path) = Ada.Directories.Ordinary_File
+        and then Ada.Directories.Size (Path) in 1 .. 65_536
+        and then SHA256_Hex (Project_Tools.Files.Read_Raw_File (Path)) = Expected
+      then
+         OK := (if Temp = "" then Hostkit.Fs.Delete_File (Path) else Hostkit.Fs.Replace_File (Temp, Path));
+      end if;
+      Hostkit.Locks.Release (Guard);
+      return OK;
+   exception
+      when others =>
+         Hostkit.Locks.Release (Guard);
+         return False;
+   end Update_Session;
+
+   package body Protocol is
+      function Start
+        (Username : String;
+         Read_Secret : not null access function (Label : String) return String;
+         Random : in out CryptoLib.Random.Random_Source;
+         Item : out Account;
+         Diagnostic : out Unbounded_String) return SDK_Status
+      is
+         Doc : J.Document;
+         Proof : SRP.Proofs;
+         Reply : Unbounded_String;
+         Result : SDK_Status;
+         Pending : Account;
+         User : constant String := JSON_Pair ("Username", Username);
+      begin
+         Item := (others => <>);
+         if Username'Length not in 1 .. 320 or else (for some C of Username => C <= ' ') then
+            Diagnostic := To_Unbounded_String ("Invalid Proton username");
+            return SDK_Invalid_Config;
+         end if;
+         Result := Exchange (Challenge, Pending.Session, "{" & User & "}", Reply, Diagnostic);
+         if Result /= SDK_Ok then
+            return Result;
+         end if;
+         Parse (Reply, Doc);
+         if not SRP.Generate (Number (Doc, Doc.Root, "Version"), Read_Secret ("Proton password"),
+                              Field (Doc, Doc.Root, "Salt"), Field (Doc, Doc.Root, "Modulus"),
+                              Field (Doc, Doc.Root, "ServerEphemeral"), Random, Proof)
+         then
+            Diagnostic := To_Unbounded_String ("Invalid Proton SRP challenge or unsupported password");
+            return SDK_Crypto_Unavailable;
+         end if;
+         Result := Exchange
+           (Authenticate, Pending.Session,
+            "{" & User & "," & JSON_Pair ("SRPSession", Field (Doc, Doc.Root, "SRPSession")) & ","
+            & JSON_Pair ("ClientEphemeral", SRP.Client_Ephemeral (Proof)) & ","
+            & JSON_Pair ("ClientProof", SRP.Client_Proof (Proof)) & ",""PersistentCookies"":0}", Reply, Diagnostic);
+         if Result /= SDK_Ok then
+            return Result;
+         end if;
+         Parse (Reply, Doc);
+         if not SRP.Accept_Server (Proof, Field (Doc, Doc.Root, "ServerProof")) then
+            Diagnostic := To_Unbounded_String ("Proton server proof did not verify");
+            return SDK_Provider_Missing;
+         end if;
+         Pending.Session.UID := To_Unbounded_String (Field (Doc, Doc.Root, "UID"));
+         Pending.User_Id := To_Unbounded_String (Field (Doc, Doc.Root, "UserID"));
+         Tokens (Doc, Pending.Session);
+         declare
+            Flags : constant Natural := Number (Doc, Member (Doc, Doc.Root, "2FA"), "Enabled");
+         begin
+            if Flags mod 2 = 1 then
+               declare
+                  Code : constant String := Read_Secret ("Proton authenticator code");
+               begin
+                  if Code'Length /= 6 or else (for some C of Code => C not in '0' .. '9') then
+                     Diagnostic := To_Unbounded_String ("Expected a six-digit Proton authenticator code");
+                     return SDK_Provider_Missing;
+                  end if;
+                  Result := Exchange (Two_Factor, Pending.Session, "{" & JSON_Pair ("TwoFactorCode", Code) & "}",
+                                      Reply, Diagnostic);
+               end;
+               if Result /= SDK_Ok then
+                  return Result;
+               end if;
+               Parse (Reply, Doc);
+               Tokens (Doc, Pending.Session, Optional => True);
+            elsif Flags /= 0 then
+               Diagnostic := To_Unbounded_String ("This Proton account requires an unsupported second factor");
+               return SDK_Provider_Missing;
+            end if;
+         end;
+         Item := Pending;
+         return SDK_Ok;
+      exception
+         when Invalid_Response | Constraint_Error =>
+            Diagnostic := To_Unbounded_String ("Invalid Proton authentication response");
+            return SDK_HTTP_Failed;
+      end Start;
+
+      --  Retry only a request explicitly rejected before authorization.
+      --  Network failures may have occurred after a write was accepted.
+      function Authorized_Exchange
+        (Operation : Endpoint; Item : in out Account; Payload : String;
+         Response, Diagnostic : out Unbounded_String; Resource : String := "";
+         On_Refresh : access procedure (Updated : in out Account) := null;
+         Can_Retry : access function return Boolean := null) return SDK_Status
+      is
+         Reply : Unbounded_String;
+         Doc : J.Document;
+         Result : SDK_Status;
+      begin
+         Result := Exchange (Operation, Item.Session, Payload, Response, Diagnostic, Resource);
+         if Result /= SDK_Provider_Missing then
+            return Result;
+         end if;
+         Result := Exchange
+           (Rotate, Item.Session,
+            "{""ResponseType"":""token"",""GrantType"":""refresh_token"",""RedirectURI"":""https://protonmail.com"","
+            & JSON_Pair ("RefreshToken", To_String (Item.Session.Refresh_Token)) & "}", Reply, Diagnostic);
+         if Result /= SDK_Ok then
+            return Result;
+         end if;
+         Parse (Reply, Doc);
+         if Doc.Has_Member (Doc.Root, "Error")
+           or else (Doc.Has_Member (Doc.Root, "UserID") and then Field (Doc, Doc.Root, "UserID") /= Item.User_Id)
+         then
+            raise Invalid_Response;
+         end if;
+         Tokens (Doc, Item.Session);
+         Item.Rotated := True;
+         if On_Refresh /= null then
+            On_Refresh (Item);
+         end if;
+         if Can_Retry /= null and then not Can_Retry.all then
+            return SDK_Invalid_Config;
+         end if;
+         return Exchange (Operation, Item.Session, Payload, Response, Diagnostic, Resource);
+      exception
+         when Invalid_Response | Constraint_Error =>
+            Diagnostic := To_Unbounded_String ("Invalid Proton session refresh response");
+            return SDK_HTTP_Failed;
+      end Authorized_Exchange;
+
+      function Unlock_Root
+        (Item : Account; Credentials : in out Account; Drive : J.Document; Password : String;
+         Diagnostic : out Unbounded_String;
+         Visit : access procedure (Name : String; Folder : Boolean); Remote_Path, Destination : String;
+         Resume : Boolean; Action : Drive_Action; Recursive : Boolean;
+         Revision_ID : String; On_Revision : access procedure (Info : Revision_Info);
+         Preview : access Sync_Plan; Preview_Base : access Unbounded_String;
+         Require_Missing : Boolean; Completed : in out Transfer_Report;
+         On_Refresh : access procedure (Updated : in out Account); Source : Archive_State;
+         Observe : access procedure (Name, Version : String))
+         return SDK_Status
+      is
+         User_Key, Address_Key, Share_Key, Root_Key : PGP.Key;
+         Users, Salts, Addresses : J.Document;
+         Reply : Unbounded_String;
+         Status : SDK_Status;
+         Restoring : constant Boolean :=
+           Action in Read_Only | Resume_Pinned | Inspect_Restore and then Destination /= "";
+         Checkpoint : constant String :=
+           Destination & (if Restoring then ".proton-restore" else ".proton-upload");
+         Recovering : Boolean := False;
+         Guard : Hostkit.Locks.Lock;
+         Space : Quota_Info;
+         Pinned_Upload : constant Boolean := Action in Recover_Upload | Inspect_Upload;
+         Syncing : constant Boolean := Pinned_Upload or else Action in Sync_File | Sync_With_Parents;
+         Writing : constant Boolean := Syncing or else Action in Upload | Upload_With_Parents | New_Revision;
+
+         Source_Changed : Boolean := False;
+
+         function Source_Current return Boolean is
+         begin
+            Source_Changed := Source /= No_Archive and then Inspect_Archive (Destination) /= Source;
+            return not Source_Changed;
+         end Source_Current;
+
+         --  Keep rotated credentials on the caller's account even if a later
+         --  block fails. Storage endpoints use only their scoped block token.
+         function Drive_Exchange
+           (Operation : Endpoint; Session : Session_Info; Payload : String;
+            Response, Diagnostic : out Unbounded_String; Resource : String := "") return SDK_Status is
+            Mutating : constant Boolean :=
+              Operation in Folder_Create | Draft | Revision_Draft | Reserve_Block | Send_Block | Commit;
+         begin
+            if Mutating and then not Source_Current then
+               return SDK_Invalid_Config;
+            elsif Operation in Storage | Send_Block then
+               return Exchange (Operation, Session, Payload, Response, Diagnostic, Resource);
+            end if;
+            return Authorized_Exchange
+              (Operation, Credentials, Payload, Response, Diagnostic, Resource, On_Refresh,
+               (if Mutating then Source_Current'Access else null));
+         end Drive_Exchange;
+
+         function Fetch_File is new Download (Drive_Exchange, Concurrent_Storage);
+         function Create is new Create_Node (Drive_Exchange);
+
+         function Insufficient_Space return Boolean is
+            User : constant J.Node := Member (Users, Users.Root, "User");
+         begin
+            if not Writing
+              or else (Resume and then Ada.Directories.Exists (Checkpoint))
+              or else not Read_Quota (Users, User, Space)
+            then
+               return False;
+            end if;
+            declare
+               Size : constant Ada.Directories.File_Size := Ada.Directories.Size (Destination);
+            begin
+               if Upload_Block_Size (Size) /= 0 and then not Fits (Space, Size) then
+                  Diagnostic := To_Unbounded_String
+                    ("Insufficient Proton storage. Available bytes" & Available (Space)'Image);
+                  return True;
+               end if;
+               return False;
+            end;
+         exception
+            when Ada.Directories.Name_Error | Ada.Directories.Use_Error =>
+               --  The writer reports file errors before opening a draft.
+               return False;
+         end Insufficient_Space;
+
+         --  Serialize access to each upload checkpoint or restore cache.
+         function Lock_Transfer (Path : String) return Boolean is
+            use type Ada.Directories.File_Kind;
+            use type Hostkit.Locks.Lock_Outcome;
+         begin
+            return not Hostkit.Fs.Is_Link (Path)
+              and then (not Ada.Directories.Exists (Path)
+                        or else Ada.Directories.Kind (Path) = Ada.Directories.Ordinary_File)
+              and then Hostkit.Locks.Acquire (Path, Hostkit.Locks.Lock_Exclusive, False, Guard)
+                = Hostkit.Locks.Lock_Ok;
+         end Lock_Transfer;
+
+         procedure Clear is
+         begin
+            Hostkit.Locks.Release (Guard);
+            PGP.Clear (Root_Key);
+            PGP.Clear (Share_Key);
+            PGP.Clear (Address_Key);
+            PGP.Clear (User_Key);
+         end Clear;
+
+         function Find (Doc : J.Document; List : J.Node; ID : String := "") return J.Node is
+         begin
+            if not J.Is_Present (List) or else Doc.Kind (List) /= J.Array_Value then
+               raise Unsupported;
+            end if;
+            for I in 1 .. Doc.Length (List) loop
+               declare
+                  N : constant J.Node := Doc.Element (List, I);
+               begin
+                  if (ID /= "" and then Field (Doc, N, "ID") = ID)
+                    or else (ID = "" and then Number (Doc, N, "Primary") = 1)
+                  then
+                     return N;
+                  end if;
+               end;
+            end loop;
+            raise Unsupported;
+         end Find;
+
+         procedure Open_Child
+           (Doc : J.Document; N : J.Node; Parent, Signer : PGP.Key; Child : out PGP.Key;
+            Key_Name, Token_Name, Signature_Name : String)
+         is
+            Token : Unbounded_String;
+         begin
+            if not PGP.Open_Token (Parent, Armor (Doc, N, Token_Name), Token)
+              or else not PGP.Verify (Signer, To_String (Token), Armor (Doc, N, Signature_Name))
+              or else not PGP.Unlock (Armor (Doc, N, Key_Name), To_String (Token), Child)
+            then
+               raise Unsupported;
+            end if;
+         end Open_Child;
+
+         package IDs is new Ada.Containers.Indefinite_Ordered_Sets (String);
+         Folders : IDs.Set;
+         Move_ID, Old_Hash, Old_Parent, Move_Token : Unbounded_String;
+
+         function Walk
+           (Email, Hash_Key, Root : String; Parent : PGP.Key; Path : String; Depth : Positive;
+            Prefix : String := "") return SDK_Status
+         is
+            Seen, Pending, Anchors : IDs.Set;
+            Anchor, Request : Unbounded_String;
+            Page, Metadata : J.Document;
+            Volume : constant String := To_String (Item.Volume_Id);
+            Slash : constant Natural := Ada.Strings.Fixed.Index (Path, "/");
+            Wanted : constant String := (if Slash = 0 then Path else Path (Path'First .. Slash - 1));
+            Lookup : constant String := HMAC_SHA256_Hex (Hash_Key, Wanted);
+            Expect_File : constant Boolean := Slash = 0 and then Visit = null and then Action /= Make_Path;
+            Found, Stopped : exception;
+            Selected : J.Node;
+            function Descend (Details : J.Node; Child_Prefix : String) return SDK_Status;
+
+            function Create_Leaf return SDK_Status is
+               Node : PGP.Key;
+            begin
+               if Syncing and then Revision_ID /= "" then
+                  Diagnostic := To_Unbounded_String ("The required Proton file or revision is missing");
+                  return SDK_Not_Found;
+               elsif Syncing and then Insufficient_Space then
+                  return SDK_Invalid_Config;
+               elsif Preview /= null then
+                  Preview.all := Create_File;
+                  return SDK_Ok;
+               end if;
+               return Create (Item, Parent, Address_Key, Root, Email, Wanted, Lookup, Destination,
+                              Node, (others => <>), Action = Make_Folder, Resume, Diagnostic, Completed,
+                              Mode => Action);
+            end Create_Leaf;
+
+            --  A new file draft may be invisible or already committed. Route
+            --  it through upload recovery in either case. Create rechecks
+            --  the signed binding against the local bytes and destination.
+            function Revision_Checkpoint return Boolean is
+               use type Ada.Directories.File_Kind;
+               Text : Unbounded_String;
+               Doc : J.Document;
+            begin
+               if Ada.Directories.Kind (Checkpoint) /= Ada.Directories.Ordinary_File
+                 or else Ada.Directories.Size (Checkpoint) not in 1 .. 8192
+                 or else not PGP.Open_Signed (Parent, Address_Key, Project_Tools.Files.Read_Raw_File (Checkpoint), Text)
+               then
+                  raise Unsupported;
+               end if;
+               Parse (Text, Doc);
+               return Doc.Has_Member (Doc.Root, "Base");
+            end Revision_Checkpoint;
+
+            procedure Read_Link (Details : J.Node) is
+               Link : constant J.Node := Member (Metadata, Details, "Link");
+               ID : constant String := Field (Metadata, Link, "LinkID");
+               Kind : constant Natural := Number (Metadata, Link, "Type");
+               Signer : constant J.Node := Member (Metadata, Link, "NameSignatureEmail");
+               Name : Unbounded_String;
+            begin
+               if not Pending.Contains (ID) or else Kind not in 1 .. 2
+                 or else Folders.Contains (ID)
+                 or else Field (Metadata, Link, "ParentLinkID") /= Root
+               then
+                  raise Invalid_Response;
+               end if;
+               Pending.Delete (ID);
+               if Path /= "" and then Field (Metadata, Link, "NameHash") /= Lookup then
+                  return;
+               end if;
+               if (if J.Is_Present (Signer) and then Metadata.Kind (Signer) /= J.Null_Value
+                          then Field (Metadata, Link, "NameSignatureEmail") /= Email
+                          else Field (Metadata, Link, "SignatureEmail") /= Email)
+                 or else not PGP.Open_Signed (Parent, Address_Key, Armor (Metadata, Link, "Name"), Name)
+                 or else To_String (Name) in "" | "." | ".."
+                 or else (for some C of To_String (Name) => C < ' ' or else C in ASCII.DEL | '/')
+                 or else HMAC_SHA256_Hex (Hash_Key, To_String (Name)) /= Field (Metadata, Link, "NameHash")
+               then
+                  raise Unsupported;
+               end if;
+               if Path /= "" then
+                  if Name /= Wanted then
+                     raise Invalid_Response;
+                  elsif Slash = 0 and then (Require_Missing or else Length (Move_ID) > 0) then
+                     Diagnostic := To_Unbounded_String ("Proton destination already exists. Preview the archive again");
+                     Status := SDK_Invalid_Config;
+                     raise Stopped;
+                  elsif Expect_File /= (Kind = 2) then
+                     Diagnostic := To_Unbounded_String
+                       (if Kind = 2 then "Expected a Proton folder at this path" else "Expected a Proton file");
+                     Status := SDK_Invalid_Config;
+                     raise Stopped;
+                  end if;
+                  Selected := Details;
+                  raise Found;
+               end if;
+               if Observe /= null then
+                  if Kind = 1 then
+                     Observe (Prefix & To_String (Name), "");
+                  else
+                     declare
+                        File : constant J.Node := Member (Metadata, Details, "File");
+                        Active : constant J.Node := Member (Metadata, File, "ActiveRevision");
+                        Version : constant String := Field (Metadata, Active, "RevisionID");
+                     begin
+                        if not Safe_ID (Version) or else Field (Metadata, Active, "SignatureEmail") /= Email then
+                           raise Unsupported;
+                        end if;
+                        Observe (Prefix & To_String (Name), Version);
+                     end;
+                  end if;
+               else
+                  Visit (Prefix & To_String (Name), Kind = 1);
+               end if;
+               if Recursive and then Kind = 1 then
+                  Status := Descend (Details, Prefix & To_String (Name) & "/");
+                  if Status /= SDK_Ok then
+                     raise Stopped;
+                  end if;
+               end if;
+            end Read_Link;
+
+            procedure Fetch_Links (Payload : String) is
+            begin
+               Status := Drive_Exchange (Links, Item.Session, Payload, Reply, Diagnostic, Volume & "/links");
+               if Status /= SDK_Ok then
+                  raise Stopped;
+               end if;
+               Parse (Reply, Metadata);
+               declare
+                  Items : constant J.Node := Member (Metadata, Metadata.Root, "Links");
+               begin
+                  if not J.Is_Present (Items) or else Metadata.Kind (Items) /= J.Array_Value
+                    or else Metadata.Length (Items) /= Natural (Pending.Length)
+                  then
+                     raise Invalid_Response;
+                  end if;
+                  for Index in 1 .. Metadata.Length (Items) loop
+                     Read_Link (Metadata.Element (Items, Index));
+                  end loop;
+               end;
+            end Fetch_Links;
+
+            function Batch (Op : Endpoint; ID, Payload, Resource : String) return SDK_Status is
+               Reply_Doc : J.Document;
+               Result : constant SDK_Status := Drive_Exchange
+                 (Op, Item.Session, Payload, Reply, Diagnostic, Volume & Resource);
+            begin
+               if Result /= SDK_Ok then
+                  return Result;
+               end if;
+               Parse (Reply, Reply_Doc, Expected => 1001);
+               declare
+                  List : constant J.Node := Member (Reply_Doc, Reply_Doc.Root, "Responses");
+               begin
+                  if not J.Is_Present (List) or else Reply_Doc.Kind (List) /= J.Array_Value
+                    or else Reply_Doc.Length (List) /= 1
+                  then
+                     raise Invalid_Response;
+                  end if;
+                  declare
+                     N : constant J.Node := Reply_Doc.Element (List, 1);
+                     Outcome : constant J.Node := Member (Reply_Doc, N, "Response");
+                  begin
+                     if Field (Reply_Doc, N, "LinkID") /= ID or else Number (Reply_Doc, Outcome, "Code") /= 1000
+                       or else Reply_Doc.Has_Member (Outcome, "Error")
+                     then
+                        raise Invalid_Response;
+                     end if;
+                  end;
+               end;
+               Completed.Link_ID := To_Unbounded_String (ID);
+               return SDK_Ok;
+            exception
+               when Invalid_Response | Constraint_Error =>
+                  Diagnostic := To_Unbounded_String ("Proton did not confirm the requested file operation");
+                  return SDK_HTTP_Failed;
+            end Batch;
+
+            function Trash (ID : String) return SDK_Status is
+              (Batch (Trash_Link, ID, "{""LinkIDs"":[""" & ID & """]}", "/trash_multiple"));
+
+            function Relocate return SDK_Status is
+               package W renames PGP.Writer;
+               Random : CryptoLib.Random.Random_Source;
+               Check : Unbounded_String;
+            begin
+               CryptoLib.Random.Initialize_Production (Random);
+               declare
+                  Name : constant String := W.Seal (Random, Parent, Address_Key, Wanted);
+                  Fields : constant String := JSON_Pair ("Name", Name) & "," & JSON_Pair ("Hash", Lookup)
+                    & "," & JSON_Pair ("OriginalHash", To_String (Old_Hash));
+                  Signer : constant String := JSON_Pair ("NameSignatureEmail", Email);
+                  ID : constant String := To_String (Move_ID);
+                  Result : SDK_Status;
+               begin
+                  if not PGP.Open_Signed (Parent, Address_Key, Name, Check) or else Check /= Wanted then
+                     raise Unsupported;
+                  elsif Old_Parent = Root then
+                     Result := Drive_Exchange
+                       (Rename_Link, Item.Session, "{" & Fields & "," & Signer & ",""MIMEType"":null}",
+                        Reply, Diagnostic, Volume & "/links/" & ID & "/rename");
+                     if Result = SDK_Ok then
+                        Parse (Reply, Page);
+                     end if;
+                     return Result;
+                  end if;
+                  declare
+                     Token : constant String := W.Enclose (Random, Parent, To_String (Move_Token));
+                  begin
+                     if not PGP.Open_Token (Parent, Token, Check) or else Check /= Move_Token then
+                        raise Unsupported;
+                     end if;
+                     return Batch
+                       (Move_Link, ID, "{" & JSON_Pair ("ParentLinkID", Root) & "," & Signer & ","
+                        & JSON_Pair ("SignatureEmail", Email) & ",""Links"":[{" & JSON_Pair ("LinkID", ID)
+                        & "," & Fields & "," & JSON_Pair ("NodePassphrase", Token) & ","
+                        & JSON_Pair ("NodePassphraseSignature", W.Sign (Address_Key, To_String (Move_Token)))
+                        & "}]}", "/links/move-multiple");
+                  end;
+               end;
+            end Relocate;
+
+            function History (ID : String; File : J.Node) return SDK_Status is
+               Current : constant String := Field (Metadata, Member (Metadata, File, "ActiveRevision"), "RevisionID");
+               Doc : J.Document;
+               Versions : IDs.Set;
+               package Rows is new Ada.Containers.Vectors (Positive, Revision_Info);
+               Entries : Rows.Vector;
+               Result : constant SDK_Status := Drive_Exchange
+                 (Revision, Item.Session, "", Reply, Diagnostic, Volume & "/files/" & ID & "/revisions");
+            begin
+               if Result /= SDK_Ok then
+                  return Result;
+               end if;
+               Parse (Reply, Doc);
+               declare
+                  List : constant J.Node := Member (Doc, Doc.Root, "Revisions");
+               begin
+                  if not J.Is_Present (List) or else Doc.Kind (List) /= J.Array_Value then
+                     raise Invalid_Response;
+                  end if;
+                  for I in 1 .. Doc.Length (List) loop
+                     declare
+                        Rev : constant J.Node := Doc.Element (List, I);
+                        Version : constant String := Field (Doc, Rev, "ID");
+                        State : constant Natural := Number (Doc, Rev, "State");
+                     begin
+                        if not Safe_ID (Version) or else Versions.Contains (Version) or else State > 2
+                          or else (State = 1) /= (Version = Current)
+                        then
+                           raise Invalid_Response;
+                        end if;
+                        Versions.Insert (Version);
+                        if State /= 0 then
+                           declare
+                              Timestamp : constant J.Node := Member (Doc, Rev, "CreateTime");
+                              Bytes : constant J.Node := Member (Doc, Rev, "Size");
+                              Created : Long_Long_Integer := -1;
+                           begin
+                              if J.Is_Present (Timestamp) and then Doc.Kind (Timestamp) /= J.Null_Value then
+                                 if Doc.Kind (Timestamp) /= J.Integer_Value or else Doc.As_Integer (Timestamp) < 0 then
+                                    raise Invalid_Response;
+                                 end if;
+                                 Created := Doc.As_Integer (Timestamp);
+                              end if;
+                              if not J.Is_Present (Bytes) or else Doc.Kind (Bytes) /= J.Integer_Value
+                                or else Doc.As_Integer (Bytes) < 0
+                              then
+                                 raise Invalid_Response;
+                              end if;
+                              Entries.Append (Revision_Info'(To_Unbounded_String (Version), State = 1,
+                                                            Created, Doc.As_Integer (Bytes)));
+                           end;
+                        end if;
+                     end;
+                  end loop;
+               end;
+               if not Versions.Contains (Current) then
+                  raise Invalid_Response;
+               end if;
+               for Entry_Info of Entries loop
+                  On_Revision (Entry_Info);
+               end loop;
+               return SDK_Ok;
+            exception
+               when Invalid_Response | Constraint_Error =>
+                  Diagnostic := To_Unbounded_String ("Invalid or inconsistent Proton revision history");
+                  return SDK_HTTP_Failed;
+            end History;
+
+            function Descend (Details : J.Node; Child_Prefix : String) return SDK_Status is
+               Link : constant J.Node := Member (Metadata, Details, "Link");
+               ID : constant String := Field (Metadata, Link, "LinkID");
+               Child : PGP.Key;
+               Result : SDK_Status;
+            begin
+               Open_Child (Metadata, Link, Parent, Address_Key, Child,
+                           "NodeKey", "NodePassphrase", "NodePassphraseSignature");
+               if Slash = 0 and then Action = Move_File then
+                  if not Safe_ID (ID)
+                    or else not PGP.Open_Token (Parent, Armor (Metadata, Link, "NodePassphrase"), Move_Token)
+                  then
+                     raise Unsupported;
+                  end if;
+                  Move_ID := To_Unbounded_String (ID);
+                  Old_Hash := To_Unbounded_String (Lookup);
+                  Old_Parent := To_Unbounded_String (Root);
+                  Result := SDK_Ok;
+               elsif Slash = 0 and then Action in Trash_File | Inspect_Trash then
+                  if Action = Trash_File and then Revision_ID = "" then
+                     Result := Trash (ID);
+                  else
+                     declare
+                        File : constant J.Node := Member (Metadata, Details, "File");
+                        Active : constant J.Node := Member (Metadata, File, "ActiveRevision");
+                        Base : constant String := Field (Metadata, Active, "RevisionID");
+                     begin
+                        if not Safe_ID (Base) or else Field (Metadata, Active, "SignatureEmail") /= Email then
+                           raise Unsupported;
+                        elsif Revision_ID /= "" and then Base /= Revision_ID then
+                           Diagnostic := To_Unbounded_String ("Proton revision changed. Preview the file again");
+                           Result := SDK_Invalid_Config;
+                        elsif Action = Inspect_Trash then
+                           Completed := (Outcome => Trash_Inspected, Revision_ID => To_Unbounded_String (Base),
+                                         others => <>);
+                           Result := SDK_Ok;
+                        else
+                           --  Drive accepts only link IDs here, so this check cannot be atomic.
+                           Result := Trash (ID);
+                        end if;
+                     end;
+                  end if;
+               elsif Slash = 0 and then (Action = New_Revision or else Syncing) then
+                  declare
+                     File : constant J.Node := Member (Metadata, Details, "File");
+                     Active : constant J.Node := Member (Metadata, File, "ActiveRevision");
+                     Base : constant String := Field (Metadata, Active, "RevisionID");
+                     Compare_First : constant Boolean := Syncing and then not Recovering;
+                     Target : constant Revision_Target :=
+                       (To_Unbounded_String (ID), To_Unbounded_String (Base),
+                        To_Unbounded_String (Field (Metadata, File, "ContentKeyPacket")),
+                        To_Unbounded_String (Armor (Metadata, File, "ContentKeyPacketSignature")),
+                        To_Unbounded_String (Revision_ID));
+                  begin
+                     if not Safe_ID (ID) or else not Safe_ID (Base)
+                       or else Field (Metadata, Active, "SignatureEmail") /= Email
+                     then
+                        raise Unsupported;
+                     end if;
+                     Result := SDK_Ok;
+                     if Compare_First and then Revision_ID /= "" and then Base /= Revision_ID then
+                        Diagnostic := To_Unbounded_String ("Proton revision changed. Preview the archive again");
+                        Result := SDK_Invalid_Config;
+                     elsif Compare_First then
+                        Result := Fetch_File (Metadata, File, Child, Address_Key, ID, Email, Destination,
+                                              "", Item, False, Verify_File, Diagnostic, Completed);
+                     end if;
+                     if Compare_First and then Result in SDK_Ok | SDK_Content_Mismatch and then not Source_Current then
+                        Result := SDK_Invalid_Config;
+                     elsif not Compare_First or else Result = SDK_Content_Mismatch then
+                        if Syncing and then Insufficient_Space then
+                           Result := SDK_Invalid_Config;
+                        elsif Preview /= null then
+                           Preview.all := Add_Revision;
+                           Diagnostic := Null_Unbounded_String;
+                           Result := SDK_Ok;
+                        else
+                           Result := Create (Item, Parent, Address_Key, Root, Email, Wanted, Lookup, Destination,
+                                             Child, Target, False, Resume, Diagnostic, Completed, Mode => Action);
+                        end if;
+                     elsif Result = SDK_Ok and then Preview /= null then
+                        Preview.all := Unchanged;
+                     end if;
+                     if Result = SDK_Ok and then Preview_Base /= null then
+                        Preview_Base.all := Target.Base;
+                     end if;
+                  end;
+               elsif Expect_File and then On_Revision /= null then
+                  Result := History (ID, Member (Metadata, Details, "File"));
+               elsif Expect_File then
+                  Result := Fetch_File (Metadata, Member (Metadata, Details, "File"), Child, Address_Key,
+                                        ID, Email, Destination, Revision_ID, Item, Resume,
+                                        Action, Diagnostic, Completed);
+               else
+                  declare
+                     Folder : constant J.Node := Member (Metadata, Details, "Folder");
+                     Message : constant String := Armor (Metadata, Folder, "NodeHashKey");
+                     Secret : Unbounded_String;
+                  begin
+                     if not PGP.Open_Signed (Child, Child, Message, Secret)
+                       and then not PGP.Open_Signed (Child, Address_Key, Message, Secret)
+                     then
+                        raise Unsupported;
+                     end if;
+                     if Slash = 0 and then Action = Make_Path then
+                        Result := SDK_Ok;
+                     else
+                        Result := Walk (Email, To_String (Secret), ID, Child,
+                                        (if Slash = 0 then "" else Path (Slash + 1 .. Path'Last)),
+                                        Depth + 1, Child_Prefix);
+                     end if;
+                  end;
+               end if;
+               PGP.Clear (Child);
+               return Result;
+            exception
+               when others =>
+                  PGP.Clear (Child);
+                  raise;
+            end Descend;
+         begin
+            if not Safe_ID (Volume) or else not Safe_ID (Root) or else Depth > 64
+              or else (Path /= "" and then (Wanted in "" | "." | ".." or else Slash = Path'Last))
+              or else (for some C of Wanted => C < ' ' or else C = ASCII.DEL)
+            then
+               raise Invalid_Response;
+            end if;
+            --  Reject back edges before a recursive listing emits the name.
+            if Action = Restore_Trash then
+               return Batch (Restore_Link, Path, "{""LinkIDs"":[""" & Path & """]}", "/trash/restore_multiple");
+            end if;
+            Folders.Insert (Root);
+            if Slash = 0 and then Action in Upload | Upload_With_Parents | Make_Folder then
+               return Create_Leaf;
+            elsif Slash = 0 and then Recovering then
+               if not Revision_Checkpoint then
+                  return Create_Leaf;
+               elsif Require_Missing then
+                  Diagnostic := To_Unbounded_String ("Cannot resume a revision with --if-missing");
+                  return SDK_Invalid_Config;
+               end if;
+            end if;
+            loop
+               Status := Drive_Exchange
+                 (Children, Item.Session, "", Reply, Diagnostic, Volume & "/folders/" & Root & "/children"
+                  & (if Length (Anchor) = 0 then "" else "?AnchorID=" & To_String (Anchor)));
+               if Status /= SDK_Ok then
+                  return Status;
+               end if;
+               Parse (Reply, Page);
+               declare
+                  List : constant J.Node := Member (Page, Page.Root, "LinkIDs");
+                  More : constant J.Node := Member (Page, Page.Root, "More");
+               begin
+                  if not J.Is_Present (List) or else Page.Kind (List) /= J.Array_Value
+                    or else not J.Is_Present (More) or else Page.Kind (More) /= J.Boolean_Value
+                  then
+                     raise Invalid_Response;
+                  end if;
+                  for I in 1 .. Page.Length (List) loop
+                     declare
+                        N : constant J.Node := Page.Element (List, I);
+                     begin
+                        if Page.Kind (N) /= J.String_Value or else not Safe_ID (Page.As_String (N))
+                          or else Seen.Contains (Page.As_String (N))
+                        then
+                           raise Invalid_Response;
+                        end if;
+                        Seen.Insert (Page.As_String (N));
+                        Pending.Insert (Page.As_String (N));
+                        if I mod 20 = 1 then
+                           Request := To_Unbounded_String ("{""LinkIDs"":[");
+                        else
+                           Append (Request, ',');
+                        end if;
+                        Append (Request, '"' & Page.As_String (N) & '"');
+                     end;
+                     if I mod 20 = 0 or else I = Page.Length (List) then
+                        Fetch_Links (To_String (Request) & "]}");
+                     end if;
+                  end loop;
+                  exit when not Page.As_Boolean (More);
+                  Anchor := To_Unbounded_String (Field (Page, Page.Root, "AnchorID"));
+                  if not Safe_ID (To_String (Anchor)) or else Anchors.Contains (To_String (Anchor)) then
+                     raise Invalid_Response;
+                  end if;
+                  Anchors.Insert (To_String (Anchor));
+               end;
+            end loop;
+            if Slash = 0 and then Length (Move_ID) > 0 then
+               return Relocate;
+            elsif Slash = 0 and then Syncing then
+               if Recovering then
+                  Diagnostic := To_Unbounded_String ("Cannot resume because the original Proton file is missing");
+                  return SDK_Not_Found;
+               end if;
+               return Create_Leaf;
+            elsif Action in Make_Path | Upload_With_Parents | Sync_With_Parents then
+               if Resume and then Ada.Directories.Exists (Checkpoint) then
+                  Diagnostic := To_Unbounded_String ("Cannot resume because the original Proton folder is missing");
+                  return SDK_Not_Found;
+               elsif Syncing and then Insufficient_Space then
+                  return SDK_Invalid_Config;
+               elsif Preview /= null then
+                  Preview.all := Create_Path_And_File;
+                  return SDK_Ok;
+               end if;
+               --  Reopen newly created folders through the same authenticated
+               --  metadata path used for existing folders.
+               declare
+                  Node : PGP.Key;
+                  ID : aliased Unbounded_String;
+               begin
+                  Status := Create (Item, Parent, Address_Key, Root, Email, Wanted, Lookup, "",
+                                    Node, (others => <>), True, False, Diagnostic, Completed, ID'Access);
+                  if Status /= SDK_Ok then
+                     return Status;
+                  end if;
+                  if Seen.Contains (To_String (ID)) or else Folders.Contains (To_String (ID)) then
+                     raise Invalid_Response;
+                  end if;
+                  Pending.Insert (To_String (ID));
+                  Fetch_Links ("{""LinkIDs"":[""" & To_String (ID) & """]}");
+                  --  Only a verified match raises Found.
+                  raise Invalid_Response;
+               end;
+            elsif Path /= "" then
+               Diagnostic := To_Unbounded_String ("Requested Proton Drive path was not found");
+               return SDK_Not_Found;
+            end if;
+            return SDK_Ok;
+         exception
+            when Found => return Descend (Selected, "");
+            when Stopped => return Status;
+         end Walk;
+      begin
+         for Operation in User_Keys .. Address_Keys loop
+            Status := Drive_Exchange (Operation, Item.Session, "", Reply, Diagnostic);
+            if Status /= SDK_Ok then
+               return Status;
+            end if;
+            case Operation is
+               when User_Keys => Parse (Reply, Users);
+               when Key_Salts => Parse (Reply, Salts);
+               when Address_Keys => Parse (Reply, Addresses);
+            end case;
+         end loop;
+         declare
+            User : constant J.Node := Member (Users, Users.Root, "User");
+            Primary : constant J.Node := Find (Users, Member (Users, User, "Keys"));
+            Salt : constant J.Node := Find (Salts, Member (Salts, Salts.Root, "KeySalts"),
+                                            Field (Users, Primary, "ID"));
+            Address : constant J.Node := Find (Addresses, Member (Addresses, Addresses.Root, "Addresses"),
+                                               To_String (Item.Session.Address_Id));
+            Address_Primary : constant J.Node := Find (Addresses, Member (Addresses, Address, "Keys"));
+            Share : constant J.Node := Member (Drive, Drive.Root, "Share");
+            Link : constant J.Node := Member (Drive, Member (Drive, Drive.Root, "Link"), "Link");
+            Email : constant String := Field (Addresses, Address, "Email");
+         begin
+            if Field (Users, User, "ID") /= Item.User_Id or else Field (Drive, Share, "CreatorEmail") /= Email
+              or else Field (Drive, Link, "SignatureEmail") /= Email
+              or else not PGP.Unlock (Armor (Users, Primary, "PrivateKey"),
+                                      SRP.Key_Password (Password, Field (Salts, Salt, "KeySalt")), User_Key)
+            then
+               raise Unsupported;
+            end if;
+            Open_Child (Addresses, Address_Primary, User_Key, User_Key, Address_Key,
+                        "PrivateKey", "Token", "Signature");
+            Open_Child (Drive, Share, Address_Key, Address_Key, Share_Key,
+                        "Key", "Passphrase", "PassphraseSignature");
+            Open_Child (Drive, Link, Share_Key, Address_Key, Root_Key,
+                        "NodeKey", "NodePassphrase", "NodePassphraseSignature");
+            declare
+               Folder : constant J.Node := Member (Drive, Member (Drive, Drive.Root, "Link"), "Folder");
+               Message : constant String := Armor (Drive, Folder, "NodeHashKey");
+               Hash_Key : Unbounded_String;
+            begin
+               --  Older roots used the address key to sign the lookup key.
+               if not PGP.Open_Signed (Root_Key, Root_Key, Message, Hash_Key)
+                 and then not PGP.Open_Signed (Root_Key, Address_Key, Message, Hash_Key)
+               then
+                  raise Unsupported;
+               end if;
+               --  Fresh transfers share the recovery lock so a retry cannot
+               --  create a checkpoint between this check and the first write.
+               if not Source_Current then
+                  Status := SDK_Invalid_Config;
+               elsif Restoring and then not Lock_Transfer (Destination & ".proton-part.lock") then
+                  Diagnostic := To_Unbounded_String ("Cannot lock the Proton restore cache");
+                  Status := SDK_Invalid_Config;
+               elsif Writing and then Preview = null and then not Lock_Transfer (Checkpoint & ".lock") then
+                  Diagnostic := To_Unbounded_String ("Cannot lock the Proton upload checkpoint");
+                  Status := SDK_Invalid_Config;
+               elsif (Writing or else Restoring) and then Hostkit.Fs.Is_Link (Checkpoint) then
+                  Diagnostic := To_Unbounded_String ("Refusing a symbolic link at the Proton checkpoint path");
+                  Status := SDK_Invalid_Config;
+               elsif (Writing or else Restoring) and then not Resume and then Ada.Directories.Exists (Checkpoint) then
+                  Diagnostic := To_Unbounded_String ("Existing Proton checkpoint. Retry with --remote-resume");
+                  Status := SDK_Invalid_Config;
+               elsif not Syncing and then Insufficient_Space then
+                  Status := SDK_Invalid_Config;
+               elsif Visit /= null or else Remote_Path /= "" then
+                  Recovering := Syncing and then Resume and then Ada.Directories.Exists (Checkpoint);
+                  if Pinned_Upload and then not Recovering then
+                     Diagnostic := To_Unbounded_String ("No Proton upload checkpoint for this archive");
+                     Status := SDK_Invalid_Config;
+                  else
+                     Status := Walk (Email, To_String (Hash_Key), To_String (Item.Root_Id), Root_Key, Remote_Path, 1);
+                     if Status = SDK_Ok and then Action = Move_File then
+                        Folders.Clear;
+                        Status := Walk (Email, To_String (Hash_Key), To_String (Item.Root_Id),
+                                        Root_Key, Destination, 1);
+                     end if;
+                  end if;
+               end if;
+            end;
+         end;
+         Clear;
+         if Source_Changed or else
+           (Status = SDK_Ok and then (Preview /= null or else Action in Verify_File | Inspect_Upload)
+            and then not Source_Current)
+         then
+            Diagnostic := To_Unbounded_String ("Local archive changed during the Proton transfer. Check the source");
+            return SDK_Invalid_Config;
+         end if;
+         return Status;
+      exception
+         when Unsupported | Invalid_Response | Constraint_Error =>
+            Clear;
+            Diagnostic := To_Unbounded_String
+              ("Cannot verify the Proton key chain. Check the mailbox password and supported OpenPGP profile");
+            return SDK_Crypto_Unavailable;
+         when others =>
+            Clear;
+            raise;
+      end Unlock_Root;
+
+      function Authenticated_Request
+        (Operation : Endpoint; Item : in out Account; Doc : in out J.Document;
+         Diagnostic : out Unbounded_String;
+         On_Refresh : access procedure (Updated : in out Account) := null) return SDK_Status
+      is
+         Reply : Unbounded_String;
+         Result : SDK_Status;
+      begin
+         if Length (Item.Session.UID) = 0 then
+            Diagnostic := To_Unbounded_String ("Native Proton login required");
+            return SDK_Provider_Missing;
+         end if;
+         Result := Authorized_Exchange (Operation, Item, "", Reply, Diagnostic, On_Refresh => On_Refresh);
+         if Result /= SDK_Ok then
+            return Result;
+         end if;
+         Parse (Reply, Doc);
+         if Doc.Has_Member (Doc.Root, "Error") then
+            raise Invalid_Response;
+         end if;
+         Diagnostic := Null_Unbounded_String;
+         return SDK_Ok;
+      exception
+         when Invalid_Response | Constraint_Error =>
+            Diagnostic := To_Unbounded_String ("Invalid Proton session response");
+            return SDK_HTTP_Failed;
+      end Authenticated_Request;
+
+      function Check_Quota
+        (Item : in out Account; Space : out Quota_Info; Diagnostic : out Unbounded_String;
+         On_Refresh : access procedure (Updated : in out Account) := null) return SDK_Status
+      is
+         Doc : J.Document;
+         Result : constant SDK_Status := Authenticated_Request (User_Keys, Item, Doc, Diagnostic, On_Refresh);
+      begin
+         Space := (others => <>);
+         if Result /= SDK_Ok then
+            return Result;
+         end if;
+         declare
+            User : constant J.Node := Member (Doc, Doc.Root, "User");
+         begin
+            if Field (Doc, User, "ID") /= Item.User_Id or else not Read_Quota (Doc, User, Space) then
+               raise Invalid_Response;
+            end if;
+         end;
+         return SDK_Ok;
+      exception
+         when Invalid_Response | Constraint_Error =>
+            Diagnostic := To_Unbounded_String ("Proton did not return valid storage limits for this account");
+            return SDK_HTTP_Failed;
+      end Check_Quota;
+
+      function Revoke (Item : in out Account; Diagnostic : out Unbounded_String) return SDK_Status is
+         Doc : J.Document;
+         Result : constant SDK_Status := Authenticated_Request (Sign_Out, Item, Doc, Diagnostic);
+      begin
+         if Result = SDK_Ok then
+            Item := (others => <>);
+         end if;
+         return Result;
+      end Revoke;
+
+      function Logout_File
+        (Path, Passphrase : String; Diagnostic : out Unbounded_String) return SDK_Status
+      is
+         Item : Account;
+         Original, Save_Error : Unbounded_String;
+         Result : SDK_Status;
+      begin
+         if not Load (Path, Passphrase, Item, Diagnostic) then
+            return SDK_Invalid_Config;
+         end if;
+         Original := Item.File_Digest;
+         Result := Revoke (Item, Diagnostic);
+         if Result /= SDK_Ok then
+            if Item.Rotated and then not Save (Path, Passphrase, Item, Save_Error, Replacing => True) then
+               Diagnostic := To_Unbounded_String ("Logout unconfirmed and refreshed session could not be saved");
+            else
+               Diagnostic := To_Unbounded_String ("Proton logout unconfirmed. Session file retained. ") & Diagnostic;
+            end if;
+            return Result;
+         end if;
+         if not Update_Session (Path, "", Original) then
+            Diagnostic := To_Unbounded_String ("Proton session revoked. Could not safely remove the local file");
+            return SDK_Invalid_Config;
+         end if;
+         return SDK_Ok;
+      end Logout_File;
+
+      function Bootstrap
+        (Item : in out Account;
+         Diagnostic : out Unbounded_String;
+         Mailbox_Password : String := "";
+         Visit : access procedure (Name : String; Folder : Boolean) := null;
+         Remote_Path, Destination : String := "";
+         Resume : Boolean := False;
+         Action : Drive_Action := Read_Only; Recursive : Boolean := False;
+         Revision_ID : String := ""; On_Revision : access procedure (Info : Revision_Info) := null;
+         Preview : access Sync_Plan := null;
+         Preview_Base : access Unbounded_String := null;
+         Require_Missing : Boolean := False;
+         Report : access Transfer_Report := null;
+         On_Refresh : access procedure (Updated : in out Account) := null;
+         Source : Archive_State := No_Archive;
+         Observe : access procedure (Name, Version : String) := null) return SDK_Status
+      is
+         Result : SDK_Status;
+         Doc : J.Document;
+         Current : Account;
+         Completed : Transfer_Report;
+         Expected : Archive_State := No_Archive;
+      begin
+         if Report /= null then
+            Report.all := (others => <>);
+         end if;
+         if Preview_Base /= null then
+            Preview_Base.all := Null_Unbounded_String;
+            if Preview = null then
+               Diagnostic := To_Unbounded_String ("Preview base requires a sync preview");
+               return SDK_Invalid_Config;
+            end if;
+         end if;
+         if (Action = Move_File and then
+               (Resume or else not Valid_Creation_Path (Remote_Path) or else not Valid_Creation_Path (Destination)
+                or else Remote_Path = Destination))
+           or else (Action = Restore_Trash
+                    and then (Resume or else Destination /= "" or else not Safe_ID (Remote_Path)))
+         then
+            Diagnostic := To_Unbounded_String ("Invalid Proton move path or Trash link ID");
+            return SDK_Invalid_Config;
+         elsif Action in Resume_Pinned | Inspect_Restore | Recover_Upload | Inspect_Upload
+           and then (Revision_ID /= "" or else Destination = "")
+         then
+            Diagnostic := To_Unbounded_String ("Pinned transfer requires a local path and no revision override");
+            return SDK_Invalid_Config;
+         elsif Require_Missing and then (Action not in Sync_File | Sync_With_Parents or else Revision_ID /= "") then
+            Diagnostic := To_Unbounded_String ("--if-missing requires sync without a revision ID");
+            return SDK_Invalid_Config;
+         elsif Preview /= null and then (Action not in Sync_File | Sync_With_Parents or else Resume) then
+            Diagnostic := To_Unbounded_String ("Preview requires native sync without --remote-resume");
+            return SDK_Invalid_Config;
+         elsif (On_Revision /= null and then (Action /= Read_Only or else Remote_Path = "" or else Destination /= ""
+                                           or else Visit /= null or else Resume or else Recursive))
+           or else (Revision_ID /= "" and then (not Safe_ID (Revision_ID) or else On_Revision /= null
+                                              or else Visit /= null or else Remote_Path = ""
+                                              or else Action not in Read_Only | Verify_File | Sync_File
+                                                | New_Revision | Trash_File | Inspect_Trash))
+         then
+            Diagnostic := To_Unbounded_String ("Invalid native Proton revision request");
+            return SDK_Invalid_Config;
+         elsif Action in Make_Path | Upload_With_Parents | Sync_File | Sync_With_Parents
+           | Recover_Upload | Inspect_Upload
+           and then not Valid_Creation_Path (Remote_Path)
+         then
+            Diagnostic := To_Unbounded_String ("Invalid Proton path. Use 1 to 64 names relative to My Files");
+            return SDK_Invalid_Config;
+         elsif Action in Upload_With_Parents | Sync_File | Sync_With_Parents | Recover_Upload | Inspect_Upload
+           and then not Readable_Archive (Destination)
+         then
+            Diagnostic := To_Unbounded_String ("Expected a readable nonempty archive of at most 256 GiB");
+            return SDK_Invalid_Config;
+         end if;
+         if Action in Verify_File | Upload | Upload_With_Parents | New_Revision | Sync_File | Sync_With_Parents
+           | Recover_Upload | Inspect_Upload
+         then
+            Expected := Inspect_Archive (Destination);
+            if Expected = No_Archive or else (Source /= No_Archive and then Expected /= Source) then
+               Diagnostic := To_Unbounded_String ("Local Proton archive missing, changed or inaccessible");
+               return SDK_Invalid_Config;
+            end if;
+         end if;
+         Result := Authenticated_Request (My_Files, Item, Doc, Diagnostic, On_Refresh);
+         if Result /= SDK_Ok then
+            return Result;
+         end if;
+         Current := Item;
+         Current.Volume_Id := To_Unbounded_String (Field (Doc, Member (Doc, Doc.Root, "Volume"), "VolumeID"));
+         Current.Share_Id := To_Unbounded_String (Field (Doc, Member (Doc, Doc.Root, "Share"), "ShareID"));
+         Current.Session.Address_Id := To_Unbounded_String (Field (Doc, Member (Doc, Doc.Root, "Share"), "AddressID"));
+         Current.Root_Id := To_Unbounded_String
+           (Field (Doc, Member (Doc, Member (Doc, Doc.Root, "Link"), "Link"), "LinkID"));
+         if (Visit /= null and then (Destination /= "" or else Resume))
+           or else (Visit = null and then Recursive)
+           or else (Action = Verify_File and then Resume)
+           or else (Visit = null and then On_Revision = null
+                    and then Action in Read_Only | Verify_File | Upload | Upload_With_Parents | New_Revision
+                      | Sync_File | Sync_With_Parents
+                    and then (Remote_Path = "") /= (Destination = ""))
+           or else (Action in Make_Folder | Make_Path | Trash_File | Inspect_Trash
+                    and then (Destination /= "" or else Resume))
+           or else (Action /= Read_Only and then (Remote_Path = "" or else Visit /= null))
+           or else ((Visit /= null or else Remote_Path /= "") and then Mailbox_Password = "")
+         then
+            raise Invalid_Response;
+         end if;
+         if Mailbox_Password /= "" then
+            Result := Unlock_Root (Current, Item, Doc, Mailbox_Password, Diagnostic, Visit, Remote_Path,
+                                   Destination, Resume or else Action in Resume_Pinned | Inspect_Restore
+                                     | Recover_Upload | Inspect_Upload,
+                                   Action, Recursive, Revision_ID, On_Revision, Preview,
+                                   Preview_Base, Require_Missing, Completed, On_Refresh, Expected, Observe);
+            if Result /= SDK_Ok then
+               return Result;
+            end if;
+         end if;
+         Item.Volume_Id := Current.Volume_Id;
+         Item.Share_Id := Current.Share_Id;
+         Item.Root_Id := Current.Root_Id;
+         Item.Session.Address_Id := Current.Session.Address_Id;
+         if Report /= null and then Preview = null then
+            Report.all := Completed;
+         end if;
+         return SDK_Ok;
+      exception
+         when Invalid_Response | Constraint_Error =>
+            Diagnostic := To_Unbounded_String ("Invalid Proton session or My Files response");
+            return SDK_HTTP_Failed;
+      end Bootstrap;
+      function Stored_Transfer
+        (Session_Path, Remote_Path, Local : String; Action : Drive_Action;
+         Diagnostic : out Unbounded_String;
+         Resume : Boolean := False; Revision_ID : String := ""; Require_Missing : Boolean := False;
+         Report : access Transfer_Report := null; Source : Archive_State := No_Archive;
+         Observe : access procedure (Name, Version : String) := null) return SDK_Status
+      is
+         Item : Account;
+         Saved : Boolean := False;
+         procedure Ignore (Name : String; Folder : Boolean) is null;
+         Save_Error : Unbounded_String;
+         Result : SDK_Status;
+      begin
+         if Report /= null then
+            Report.all := (others => <>);
+         end if;
+         if not Valid_Creation_Path (Remote_Path) then
+            Diagnostic := To_Unbounded_String ("Invalid native Proton My Files path");
+            return SDK_Invalid_Config;
+         end if;
+         declare
+            Key : String := Credential (Session_Key);
+            procedure Persist (Updated : in out Account) is
+            begin
+               Saved := Save (Session_Path, Key, Updated, Save_Error, Replacing => True);
+            end Persist;
+         begin
+            if Load (Session_Path, Key, Item, Diagnostic) then
+               declare
+                  Password : String := Credential (Mailbox);
+               begin
+                  Result := Bootstrap
+                    (Item, Diagnostic, Password, Remote_Path => Remote_Path, Destination => Local,
+                     Resume => Resume, Action => Action, Revision_ID => Revision_ID,
+                     Require_Missing => Require_Missing, Report => Report, Source => Source,
+                     On_Refresh => Persist'Access, Observe => Observe, Recursive => Observe /= null,
+                     Visit => (if Observe = null then null else Ignore'Access));
+                  CryptoLib.Secure_Wipe.Wipe (Password'Address, Password'Length);
+               exception
+                  when others =>
+                     CryptoLib.Secure_Wipe.Wipe (Password'Address, Password'Length);
+                     raise;
+               end;
+               if Refreshed (Item) and then not Saved then
+                  Persist (Item);
+                  if not Saved then
+                     Append (Diagnostic, " Could not save refreshed Proton session. Sign in again.");
+                  end if;
+               end if;
+            else
+               Result := SDK_Provider_Missing;
+            end if;
+            CryptoLib.Secure_Wipe.Wipe (Key'Address, Key'Length);
+            return Result;
+         exception
+            when others =>
+               CryptoLib.Secure_Wipe.Wipe (Key'Address, Key'Length);
+               raise;
+         end;
+      exception
+         when Credential_Error =>
+            Diagnostic := To_Unbounded_String ("Expected private Proton session key and mailbox password files");
+            return SDK_Provider_Missing;
+      end Stored_Transfer;
+   end Protocol;
+
+   package Live is new Protocol (Send, Concurrent_Storage => True);
+
+   function Stored_Transfer
+     (Session_Path, Remote_Path, Local : String; Action : Drive_Action;
+      Diagnostic : out Unbounded_String;
+      Resume : Boolean := False; Revision_ID : String := ""; Require_Missing : Boolean := False;
+      Report : access Transfer_Report := null; Source : Archive_State := No_Archive;
+      Observe : access procedure (Name, Version : String) := null)
+      return SDK_Status renames Live.Stored_Transfer;
+
+   function Login
+     (Username : String;
+      Read_Secret : not null access function (Label : String) return String;
+      Item : out Account;
+      Diagnostic : out Unbounded_String) return SDK_Status
+   is
+      Random : CryptoLib.Random.Random_Source;
+   begin
+      CryptoLib.Random.Initialize_Production (Random);
+      return Live.Start (Username, Read_Secret, Random, Item, Diagnostic);
+   end Login;
+
+   function Check_Quota
+     (Item : in out Account; Space : out Quota_Info; Diagnostic : out Unbounded_String;
+      On_Refresh : access procedure (Updated : in out Account) := null)
+      return SDK_Status renames Live.Check_Quota;
+
+   --  For Sync_File, Revision_ID requires the specified active revision.
+   --  Require_Missing prevents sync from revising an existing file.
+   --  Preview_Base receives its ID or an empty string for a missing file.
+   --  Sync previews and errors clear Report.
+   --  Passing Preview requests a read-only sync plan, valid only on SDK_Ok.
+   function Check_Drive
+     (Item : in out Account;
+      Diagnostic : out Unbounded_String;
+      Mailbox_Password : String := "";
+      Visit : access procedure (Name : String; Folder : Boolean) := null;
+      Remote_Path, Destination : String := "";
+      Resume : Boolean := False;
+      Action : Drive_Action := Read_Only; Recursive : Boolean := False;
+      Revision_ID : String := ""; On_Revision : access procedure (Info : Revision_Info) := null;
+      Preview : access Sync_Plan := null;
+      Preview_Base : access Unbounded_String := null;
+      Require_Missing : Boolean := False;
+      Report : access Transfer_Report := null;
+      On_Refresh : access procedure (Updated : in out Account) := null;
+      Source : Archive_State := No_Archive;
+      Observe : access procedure (Name, Version : String) := null)
+      return SDK_Status renames Live.Bootstrap;
+
+   function Logout_File
+     (Path, Passphrase : String; Diagnostic : out Unbounded_String) return SDK_Status renames Live.Logout_File;
+
+   function Logout (Item : in out Account) return Boolean is
+      Diagnostic : Unbounded_String;
+   begin
+      return Live.Revoke (Item, Diagnostic) = SDK_Ok;
+   end Logout;
+
+   package Cipher renames CryptoLib.ChaCha20_Poly1305;
+   use Ada.Streams;
+   subtype Bytes is Stream_Element_Array;
+   subtype Key_Buffer is Bytes (1 .. Stream_Element_Offset (Cipher.AEAD_Key_Length));
+   subtype Salt_Buffer is Bytes (1 .. 16);
+   subtype Nonce_Buffer is Bytes (1 .. Stream_Element_Offset (Cipher.Nonce_Length));
+   Magic : constant String := "backup-proton-account-v1" & ASCII.LF;
+
+   function Derive (Passphrase : String; Salt : Salt_Buffer; Key : out Key_Buffer) return Boolean is
+     (Passphrase'Length > 0 and then CryptoLib.Argon2.Derive
+        (CryptoLib.Argon2.Argon2id, To_Bytes (Passphrase), Salt, 3, 65_536, 1, Key) = CryptoLib.Errors.Ok);
+
+   function Refreshed (Item : Account) return Boolean is (Item.Rotated);
+
+   function Save
+     (Path, Passphrase : String;
+      Item : in out Account;
+      Diagnostic : out Unbounded_String;
+      Replacing : Boolean := False) return Boolean
+   is
+      use GNAT.OS_Lib;
+      Temp : constant String := Path & ".new";
+      Random : CryptoLib.Random.Random_Source;
+      Salt : Salt_Buffer;
+      Nonce : Nonce_Buffer;
+      Key : Key_Buffer;
+      Plain : Bytes := To_Bytes
+        ("{" & JSON_Pair ("UID", To_String (Item.Session.UID)) & ","
+         & JSON_Pair ("UserID", To_String (Item.User_Id)) & ","
+         & JSON_Pair ("AccessToken", To_String (Item.Session.Access_Token)) & ","
+         & JSON_Pair ("RefreshToken", To_String (Item.Session.Refresh_Token)) & "}");
+      Wire : Bytes (1 .. Plain'Length + Stream_Element_Offset (Cipher.Tag_Length));
+      FD : File_Descriptor := Invalid_FD;
+      Created, OK : Boolean := False;
+      New_Digest : Unbounded_String;
+      procedure Clear is
+      begin
+         CryptoLib.Secure_Wipe.Wipe (Key'Address, Key'Length);
+         CryptoLib.Secure_Wipe.Wipe (Plain'Address, Plain'Length);
+      end Clear;
+   begin
+      Diagnostic := To_Unbounded_String ("Unable to protect native Proton session");
+      CryptoLib.Random.Initialize_Production (Random);
+      if Path = "" or else Length (Item.Session.UID) = 0 or else Hostkit.Fs.Is_Link (Path)
+        or else CryptoLib.Random.Fill (Random, Salt) /= CryptoLib.Errors.Ok
+        or else CryptoLib.Random.Fill (Random, Nonce) /= CryptoLib.Errors.Ok
+        or else not Derive (Passphrase, Salt, Key)
+        or else Cipher.Seal_AEAD (Key, Nonce, To_Bytes (Magic), Plain, Wire) /= CryptoLib.Errors.Ok
+      then
+         Clear;
+         return False;
+      end if;
+      Clear;
+      FD := Create_New_File (Temp, Binary);
+      if FD = Invalid_FD then
+         return False;
+      end if;
+      Created := True;
+      declare
+         Data : constant Bytes := To_Bytes (Magic) & Salt & Nonce & Wire;
+      begin
+         New_Digest := To_Unbounded_String (SHA256_Hex (From_Bytes (Data)));
+         if not Backup.Platform.Set_Permissions (Temp, 8#600#)
+           or else Write (FD, Data'Address, Data'Length) /= Data'Length
+         then
+            raise Invalid_Response;
+         end if;
+      end;
+      Close (FD, OK);
+      FD := Invalid_FD;
+      if not OK or else not
+        (if Replacing then Update_Session (Path, Temp, Item.File_Digest)
+         else Hostkit.Fs.Move_Exclusive (Temp, Path))
+      then
+         raise Invalid_Response;
+      end if;
+      Item.File_Digest := New_Digest;
+      Diagnostic := Null_Unbounded_String;
+      return True;
+   exception
+      when others =>
+         Clear;
+         if FD /= Invalid_FD then
+            Close (FD);
+         end if;
+         if Created then
+            Delete_File (Temp, OK);
+         end if;
+         return False;
+   end Save;
+
+   function Load
+     (Path, Passphrase : String;
+      Item : out Account;
+      Diagnostic : out Unbounded_String) return Boolean
+   is
+      Key : Key_Buffer;
+      Loaded : Account;
+      use type Ada.Directories.File_Kind;
+      Header : constant Stream_Element_Offset := Magic'Length + Salt_Buffer'Length + Nonce_Buffer'Length;
+      Error : Jsonlib.Errors.Error_Info;
+      Doc : J.Document;
+   begin
+      Item := (others => <>);
+      Diagnostic := To_Unbounded_String ("Unable to open native Proton session");
+      if Hostkit.Fs.Is_Link (Path) or else not Ada.Directories.Exists (Path)
+        or else Ada.Directories.Kind (Path) /= Ada.Directories.Ordinary_File
+        or else Ada.Directories.Size (Path) not in
+          Ada.Directories.File_Size (Header) + Ada.Directories.File_Size (Cipher.Tag_Length) + 1 .. 65_536
+      then
+         return False;
+      end if;
+      declare
+         Raw : constant String := Project_Tools.Files.Read_Raw_File (Path);
+         Data : constant Bytes := To_Bytes (Raw);
+         Plain : Bytes (1 .. Data'Length - Header - Stream_Element_Offset (Cipher.Tag_Length));
+      begin
+         Loaded.File_Digest := To_Unbounded_String (SHA256_Hex (Raw));
+         if Data (1 .. Magic'Length) /= To_Bytes (Magic)
+           or else not Derive (Passphrase, Data (Magic'Length + 1 .. Magic'Length + 16), Key)
+           or else Cipher.Open_AEAD
+             (Key, Data (Header - 11 .. Header), To_Bytes (Magic), Data (Header + 1 .. Data'Last), Plain)
+             /= CryptoLib.Errors.Ok
+         then
+            raise Invalid_Response;
+         end if;
+         CryptoLib.Secure_Wipe.Wipe (Key'Address, Key'Length);
+         Jsonlib.Parsers.Parse (From_Bytes (Plain), Doc, Error);
+         CryptoLib.Secure_Wipe.Wipe (Plain'Address, Plain'Length);
+         if Jsonlib.Errors.Failed (Error) then
+            return False;
+         end if;
+      end;
+      Loaded.Session.UID := To_Unbounded_String (Field (Doc, Doc.Root, "UID"));
+      Loaded.User_Id := To_Unbounded_String (Field (Doc, Doc.Root, "UserID"));
+      Tokens (Doc, Loaded.Session);
+      Item := Loaded;
+      Diagnostic := Null_Unbounded_String;
+      return True;
+   exception
+      when others =>
+         CryptoLib.Secure_Wipe.Wipe (Key'Address, Key'Length);
+         return False;
+   end Load;
+end Proton_Drive.Accounts;

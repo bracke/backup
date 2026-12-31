@@ -24,6 +24,10 @@ with CryptoLib.Errors;
 with CryptoLib.Macs;
 with Project_Tools.JSON;
 with Proton_Drive;
+with Proton_Drive.Accounts;
+with Backup.Proton_CLI;
+with Hostkit.Fs;
+with Project_Tools.Files;
 
 with SSH_Lib.Config;
 with SSH_Lib.File_Transfer;
@@ -618,7 +622,7 @@ package body Backup.Remote is
 
    function Proton_Drive_Share_Id (Location : Remote_Location) return String is
       Text  : constant String := To_String (Location.Namespace);
-      Start : constant Natural := Text'First + 14;
+      Start : constant Natural := Ada.Strings.Fixed.Index (Text, "://") + 3;
    begin
       for Index in Start .. Text'Last loop
          if Text (Index) = '/' then
@@ -651,7 +655,7 @@ package body Backup.Remote is
    is
       Namespace : constant String := To_String (Location.Namespace);
       Share     : constant String := Proton_Drive_Share_Id (Location);
-      Prefix_First : constant Natural := Namespace'First + 14 + Share'Length;
+      Prefix_First : constant Natural := Ada.Strings.Fixed.Index (Namespace, "://") + 3 + Share'Length;
       Prefix : constant String :=
         (if Prefix_First <= Namespace'Last then Namespace (Prefix_First .. Namespace'Last) else "");
    begin
@@ -682,6 +686,8 @@ package body Backup.Remote is
             return Remote_Unsupported_Transport;
          when Proton_Drive.SDK_Not_Found =>
             return Remote_Not_Found;
+         when Proton_Drive.SDK_Content_Mismatch =>
+            return Remote_Verify_Failed;
          when Proton_Drive.SDK_Rate_Limited =>
             return Remote_Timeout;
          when Proton_Drive.SDK_HTTP_Failed =>
@@ -689,14 +695,138 @@ package body Backup.Remote is
       end case;
    end Proton_Drive_Status;
 
-   function Proton_Drive_Client
+   package Native renames Proton_Drive.Accounts;
+
+   function Native_Proton (Options : Remote_Options) return Boolean is
+     (Length (Options.Proton_Drive_Native_Session_File) > 0);
+
+   function Native_Path (Location : Remote_Location; Name : String) return String is
+      Path : constant String := Proton_Drive_Remote_Path (Location, Name);
+   begin
+      return (if Path'Length > 0 and then Path (Path'First) = '/' then Path (Path'First + 1 .. Path'Last) else Path);
+   end Native_Path;
+
+   function Official_Proton (Location : Remote_Location; Options : Remote_Options) return Boolean is
+     (Proton_Drive_Share_Id (Location) = "my-files"
+      and then not Native_Proton (Options) and then Length (Options.Proton_Drive_Session_File) = 0);
+
+   function Proton_Transfer
+     (Action     : Proton_CLI.Operation;
+      Location   : Remote_Location;
+      Options    : Remote_Options;
+      Name       : String;
+      Local      : String;
+      Diagnostic : out Unbounded_String;
+      Retried    : access Natural := null;
+      Index_Version : access Unbounded_String := null;
+      Resumed : access Boolean := null;
+      Source : Native.Archive_State := Native.No_Archive) return Remote_Status
+   is
+      use type Proton_CLI.Operation;
+      Path : constant String := Proton_Drive_Remote_Path (Location, Name);
+   begin
+      if Native_Proton (Options) then
+         declare
+            Info : aliased Native.Transfer_Report;
+            Publishing : constant Boolean := Index_Version /= null and then Action = Proton_CLI.Upload;
+            Base : constant String := (if Publishing then To_String (Index_Version.all) else "");
+            Status : constant Proton_Drive.SDK_Status := Native.Stored_Transfer
+              (To_String (Options.Proton_Drive_Native_Session_File), Native_Path (Location, Name), Local,
+               (case Action is
+                   when Proton_CLI.Upload => (if Base = "" then Native.Sync_With_Parents else Native.Sync_File),
+                   when Proton_CLI.Download => Native.Read_Only,
+                   when Proton_CLI.Trash => Native.Trash_File),
+               Diagnostic, Resume => Index_Version = null and then Action /= Proton_CLI.Trash
+                 and then Options.Upload_Behavior = Upload_Resume_If_Supported,
+               Revision_ID => Base, Require_Missing => Publishing and then Base = "",
+               Report => Info'Access, Source => Source);
+         begin
+            if Status = Proton_Drive.SDK_Ok then
+               if Index_Version /= null then
+                  Index_Version.all := Info.Revision_ID;
+               end if;
+               if Resumed /= null then
+                  Resumed.all := Info.From_Checkpoint;
+               end if;
+               if Info.Checkpoint_Retained then
+                  Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "Verified Proton transfer. Checkpoint retained.");
+               end if;
+               if Length (Diagnostic) > 0 then
+                  Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, To_String (Diagnostic));
+               end if;
+            end if;
+            return Proton_Drive_Status (Status);
+         end;
+      elsif Official_Proton (Location, Options) then
+         return Proton_CLI.Transfer
+           (Action,
+            (if Path = Name then "" else Path (Path'First .. Path'Last - Name'Length - 1)),
+            Name, Local, Options, Diagnostic, Retried);
+      end if;
+      declare
+         Client : constant Proton_Drive.Client := Proton_Drive.Create
+           (Proton_Drive_Config (Location, Options), Diagnostic);
+      begin
+         if not Proton_Drive.Ready (Client) then
+            return Proton_Drive_Status (Proton_Drive.Status (Client));
+         end if;
+         case Action is
+            when Proton_CLI.Upload =>
+               return Proton_Drive_Status (Proton_Drive.Upload_File
+                 (Client, To_String (Location.Namespace), Local, Name, Diagnostic));
+            when Proton_CLI.Download =>
+               return Proton_Drive_Status (Proton_Drive.Download_File (Client, Path, Local, Diagnostic));
+            when Proton_CLI.Trash =>
+               return Proton_Drive_Status (Proton_Drive.Delete_Node (Client, Path, Diagnostic));
+         end case;
+      end;
+   end Proton_Transfer;
+
+   function Proton_Index
      (Location   : Remote_Location;
       Options    : Remote_Options;
-      Diagnostic : out Unbounded_String) return Proton_Drive.Client
+      Publish    : Boolean;
+      Text       : in out Unbounded_String;
+      Version    : not null access Unbounded_String;
+      Diagnostic : out Unbounded_String) return Remote_Status
    is
+      Dir : constant String := Hostkit.Fs.Create_Temporary_Directory ("backup-proton-index-");
+      Name : constant String := "backup-remote-index-v1";
+      Status : Remote_Status;
    begin
-      return Proton_Drive.Create (Proton_Drive_Config (Location, Options), Diagnostic);
-   end Proton_Drive_Client;
+      if Dir = "" then
+         Diagnostic := To_Unbounded_String ("Cannot stage Proton Drive inventory");
+         return Remote_Open_Failed;
+      end if;
+      declare
+         Path : constant String := Ada.Directories.Compose (Dir, Name);
+      begin
+         if Publish then
+            Project_Tools.Files.Write_Raw_File (Path, To_String (Text));
+            Status := Proton_Transfer (Proton_CLI.Upload, Location, Options, Name, Path, Diagnostic,
+                                       Index_Version => Version);
+         else
+            Status := Proton_Transfer (Proton_CLI.Download, Location, Options, Name, Path, Diagnostic,
+                                       Index_Version => Version);
+            if Status = Remote_Ok then
+               Text := To_Unbounded_String (Read_Text_File (Path));
+               if Length (Text) = 0 then
+                  Diagnostic := To_Unbounded_String ("Empty or unreadable Proton Drive inventory");
+                  Status := Remote_Read_Failed;
+               end if;
+            end if;
+         end if;
+      end;
+      Project_Tools.Files.Delete_Tree (Dir);
+      return Status;
+   exception
+      when others =>
+         if Dir /= "" then
+            Project_Tools.Files.Delete_Tree (Dir);
+         end if;
+         Diagnostic := To_Unbounded_String ("Proton Drive inventory staging failed");
+         return Remote_Copy_Failed;
+   end Proton_Index;
 
    function Percent_Encode_Path (Path : String) return String is
       Result : Unbounded_String;
@@ -5702,7 +5832,24 @@ package body Backup.Remote is
       Code        : Natural := 0;
    begin
       Validator := (Found => False, Has_ETag => False, ETag => <>);
-      if Location.Kind = Transport_Google_Drive then
+      if Location.Kind = Transport_Proton_Drive then
+         declare
+            Text : Unbounded_String;
+            Version : aliased Unbounded_String;
+            Status : constant Remote_Status :=
+              Proton_Index (Location, Options, False, Text, Version'Access, Diagnostic);
+         begin
+            if Status = Remote_Not_Found then
+               Diagnostic := Null_Unbounded_String;
+               return Remote_Ok;
+            elsif Status /= Remote_Ok then
+               return Status;
+            end if;
+            Validator.Found := True;
+            Validator.ETag := Version;
+            return Parse_HTTP_Index (To_String (Text), Inventory, Diagnostic);
+         end;
+      elsif Location.Kind = Transport_Google_Drive then
          declare
             Id : constant String := Google_Drive_File_Id
               (Location, Options, "backup-remote-index-v1", Diagnostic);
@@ -7201,6 +7348,10 @@ package body Backup.Remote is
       if Status /= Remote_Ok then
          return Status;
       end if;
+      if Native_Proton (Options) and then Location.Kind /= Transport_Proton_Drive then
+         Diagnostic := To_Unbounded_String ("A native Proton session requires a Proton Drive URL");
+         return Remote_Invalid_URL;
+      end if;
       if Location.Kind = Transport_S3 then
          Resolved := Resolved_S3_Options (Options, Diagnostic);
          if not Is_Valid_S3_Bucket (S3_Bucket (Location)) then
@@ -7336,7 +7487,29 @@ package body Backup.Remote is
             end;
          end if;
       elsif Location.Kind = Transport_Proton_Drive then
-         if Proton_Drive_Share_Id (Location)'Length = 0 then
+         if Native_Proton (Options) then
+            if Proton_Drive_Share_Id (Location) /= "my-files"
+              or else Length (Options.Proton_Drive_Session_File) > 0
+              or else Length (Options.Proton_Drive_User_Address) > 0
+              or else Length (Options.Proton_Drive_API_Base) > 0 or else Length (Options.Proton_Drive_App_Version) > 0
+            then
+               Diagnostic := To_Unbounded_String ("Native Proton requires My Files without other provider settings");
+               return Remote_Invalid_URL;
+            elsif not Native.Configured (Native.Session_Key) or else not Native.Configured (Native.Mailbox) then
+               Diagnostic := To_Unbounded_String
+                 ("Set BACKUP_PROTON_SESSION_KEY_FILE and BACKUP_PROTON_MAILBOX_PASSWORD_FILE");
+               return Remote_Authentication_Failed;
+            end if;
+         elsif Official_Proton (Location, Options) then
+            if Length (Options.Proton_Drive_User_Address) > 0 or else Length (Options.Proton_Drive_API_Base) > 0
+              or else Length (Options.Proton_Drive_App_Version) > 0
+            then
+               Diagnostic := To_Unbounded_String ("Official Proton Drive uses the CLI account and endpoint");
+               return Remote_Invalid_URL;
+            elsif not Proton_CLI.Available (Diagnostic) then
+               return Remote_Unsupported_Transport;
+            end if;
+         elsif Proton_Drive_Share_Id (Location)'Length = 0 then
             Diagnostic := To_Unbounded_String
               ("Proton Drive remote URL must include a share id");
             return Remote_Invalid_URL;
@@ -7521,24 +7694,43 @@ package body Backup.Remote is
             Status := File_Metadata (Temp_Path, True, False, Remote, Diagnostic);
             Delete_If_Exists (Temp_Path);
          end;
+      elsif Location.Kind = Transport_Proton_Drive and then Native_Proton (Options) then
+         Status := Proton_Drive_Status (Native.Stored_Transfer
+           (To_String (Options.Proton_Drive_Native_Session_File),
+            Native_Path (Location, To_String (Location.Object_Name)), Local_Path, Native.Verify_File, Diagnostic));
+         Remote := Local;
       elsif Location.Kind = Transport_Proton_Drive then
          declare
-            Temp_Path : constant String := Local_Path & ".proton-verify.tmp";
-            SDK_Diagnostic : Unbounded_String;
-            Client : constant Proton_Drive.Client :=
-              Proton_Drive_Client (Location, Options, SDK_Diagnostic);
+            Dir : constant String := Hostkit.Fs.Create_Temporary_Directory ("backup-proton-verify-");
+            Temp_Path : constant String := Dir & "/archive";
+            Retries : aliased Natural := 0;
          begin
-            Status := Proton_Drive_Status
-              (Proton_Drive.Download_File
-                 (Client, Proton_Drive_Remote_Path
-                    (Location, To_String (Location.Object_Name)),
-                  Temp_Path, Diagnostic));
+            if Dir = "" then
+               Diagnostic := To_Unbounded_String ("Cannot stage Proton Drive verification");
+               Report.Status := Remote_Open_Failed;
+               return Report.Status;
+            end if;
+            Status := Proton_Transfer
+              (Proton_CLI.Download, Location, Options, To_String (Location.Object_Name), Temp_Path,
+               Diagnostic, Retries'Access);
+            Report.Retried := Retries;
             if Status /= Remote_Ok then
+               Project_Tools.Files.Delete_Tree (Dir);
                Report.Status := Status;
                return Status;
             end if;
             Status := File_Metadata (Temp_Path, True, False, Remote, Diagnostic);
-            Delete_If_Exists (Temp_Path);
+            if Status = Remote_Ok and then Official_Proton (Location, Options) then
+               declare
+                  Hash : constant String := Http_Client.Crypto.Digest_File_SHA256_Hex (Local_Path);
+               begin
+                  if Hash'Length /= 64 or else Hash /= Http_Client.Crypto.Digest_File_SHA256_Hex (Temp_Path) then
+                     Diagnostic := To_Unbounded_String ("Proton Drive SHA-256 readback mismatch");
+                     Status := Remote_Metadata_Mismatch;
+                  end if;
+               end;
+            end if;
+            Project_Tools.Files.Delete_Tree (Dir);
          end;
       elsif Location.Kind = Transport_PCloud then
          declare
@@ -7748,19 +7940,11 @@ package body Backup.Remote is
          end if;
          return Remove_HTTP_Index (Location, Object_Name, Options, Diagnostic);
       elsif Location.Kind = Transport_Proton_Drive then
-         declare
-            SDK_Diagnostic : Unbounded_String;
-            Client : constant Proton_Drive.Client :=
-              Proton_Drive_Client (Location, Options, SDK_Diagnostic);
-         begin
-            Status := Proton_Drive_Status
-              (Proton_Drive.Delete_Node
-                 (Client, Proton_Drive_Remote_Path (Location, Object_Name), Diagnostic));
-            if Status /= Remote_Ok then
-               return Status;
-            end if;
-            return Remove_HTTP_Index (Location, Object_Name, Options, Diagnostic);
-         end;
+         Status := Proton_Transfer (Proton_CLI.Trash, Location, Options, Object_Name, "", Diagnostic);
+         if Status /= Remote_Ok then
+            return Status;
+         end if;
+         return Remove_HTTP_Index (Location, Object_Name, Options, Diagnostic);
       elsif Location.Kind = Transport_SSH then
          declare
             Session      : SSH_Lib.Sessions.Session;
@@ -7990,6 +8174,8 @@ package body Backup.Remote is
       Local_Metadata : Archive_Metadata;
       Partial_Metadata : Archive_Metadata;
       Temp_Path : Unbounded_String;
+      Source : Native.Archive_State := Native.No_Archive;
+      use type Native.Archive_State;
    begin
       Status := Parse_URL (URL, Local_Path, Location, Diagnostic);
       Report := (Status        => Status,
@@ -8021,6 +8207,14 @@ package body Backup.Remote is
          Diagnostic := To_Unbounded_String ("local archive does not exist: " & Local_Path);
          Report.Status := Remote_Not_Found;
          return Remote_Not_Found;
+      end if;
+      if Native_Proton (Options) then
+         Source := Native.Inspect_Archive (Local_Path);
+         if Source = Native.No_Archive then
+            Diagnostic := To_Unbounded_String ("Unable to identify local Proton archive");
+            Report.Status := Remote_Read_Failed;
+            return Report.Status;
+         end if;
       end if;
       if Options.Require_Encrypted and then not Backup.Encryption.Is_Encrypted (Local_Path) then
          Diagnostic := To_Unbounded_String
@@ -8115,11 +8309,9 @@ package body Backup.Remote is
          end;
       elsif Location.Kind = Transport_Proton_Drive then
          declare
-            Retry_Total : constant Natural := Report.Retried;
+            Retry_Total : aliased Natural := Report.Retried;
+            Recovered : aliased Boolean := False;
             Index_Status : Remote_Status;
-            SDK_Diagnostic : Unbounded_String;
-            Client : constant Proton_Drive.Client :=
-              Proton_Drive_Client (Location, Options, SDK_Diagnostic);
             Index_Item : constant Archive_Metadata :=
               (Archive_Id     => Location.Object_Name,
                Size           => Local_Metadata.Size,
@@ -8129,19 +8321,27 @@ package body Backup.Remote is
                Managed        => True,
                Partial        => False);
          begin
-            Status := Proton_Drive_Status
-              (Proton_Drive.Upload_File
-                 (Client, To_String (Location.Namespace), Local_Path,
-                  To_String (Location.Object_Name), Diagnostic));
+            Status := Proton_Transfer
+              (Proton_CLI.Upload, Location, Options, To_String (Location.Object_Name), Local_Path,
+               Diagnostic, Retry_Total'Access, Resumed => Recovered'Access, Source => Source);
+            Report.Retried := Retry_Total;
             if Status /= Remote_Ok then
                Report.Status := Status;
                return Status;
             end if;
-            Status := Verify_Remote_Archive (URL, Local_Path, Options, Report, Diagnostic);
-            Report.Atomic := False;
-            Report.Retried := Retry_Total;
-            if Status /= Remote_Ok then
-               return Status;
+            if Native_Proton (Options) then
+               --  Native sync already verified the signed revision and read back every block.
+               Report.Verified := True;
+               Report.Resumed := Recovered;
+               Report.Size := Local_Metadata.Size;
+               Report.Crc32 := Local_Metadata.Crc32;
+            else
+               Status := Verify_Remote_Archive (URL, Local_Path, Options, Report, Diagnostic);
+               Report.Atomic := False;
+               Report.Retried := Report.Retried + Retry_Total;
+               if Status /= Remote_Ok then
+                  return Status;
+               end if;
             end if;
             Index_Status := Upsert_HTTP_Index (Location, Index_Item, Options, Diagnostic);
             if Index_Status /= Remote_Ok then
@@ -8443,20 +8643,19 @@ package body Backup.Remote is
          end if;
       elsif Location.Kind = Transport_Proton_Drive then
          declare
-            SDK_Diagnostic : Unbounded_String;
-            Client : constant Proton_Drive.Client :=
-              Proton_Drive_Client (Location, Options, SDK_Diagnostic);
+            Retries : aliased Natural := 0;
+            Recovered : aliased Boolean := False;
          begin
-            Status := Proton_Drive_Status
-              (Proton_Drive.Download_File
-                 (Client, Proton_Drive_Remote_Path
-                    (Location, To_String (Location.Object_Name)),
-                  Local_Path, Diagnostic));
-            if Status /= Remote_Ok then
-               Report.Status := Status;
-               return Status;
-            end if;
+            Status := Proton_Transfer
+              (Proton_CLI.Download, Location, Options, To_String (Location.Object_Name), Local_Path,
+               Diagnostic, Retries'Access, Resumed => Recovered'Access);
+            Report.Resumed := Recovered;
+            Report.Retried := Retries;
          end;
+         if Status /= Remote_Ok then
+            Report.Status := Status;
+            return Status;
+         end if;
       elsif Location.Kind = Transport_SSH then
          declare
             Remote_Path  : Unbounded_String;
@@ -8566,11 +8765,17 @@ package body Backup.Remote is
       end if;
       Report.Size := Downloaded_Metadata.Size;
       Report.Crc32 := Downloaded_Metadata.Crc32;
+      if Native_Proton (Options) then
+         Report.Verified := True;
+         Report.Atomic := True;
+         Report.Status := Remote_Ok;
+         return Remote_Ok;
+      end if;
       declare
          Retry_Total : constant Natural := Report.Retried;
       begin
          Status := Verify_Remote_Archive (URL, Local_Path, Options, Report, Diagnostic);
-         Report.Retried := Retry_Total;
+         Report.Retried := Report.Retried + Retry_Total;
          return Status;
       end;
    end Download_Archive;
@@ -8813,7 +9018,19 @@ package body Backup.Remote is
       Client_Status : Remote_Status;
       Payload     : constant String := Build_HTTP_Index (Inventory);
    begin
-      if Location.Kind = Transport_Google_Drive then
+      if Location.Kind = Transport_Proton_Drive then
+         declare
+            Text : Unbounded_String := To_Unbounded_String (Payload);
+            Version : aliased Unbounded_String := Validator.ETag;
+         begin
+            if Native_Proton (Options) and then Validator.Found and then Length (Version) = 0 then
+               Diagnostic := To_Unbounded_String ("Missing Proton inventory revision");
+               return HTTP_Index_Failed;
+            end if;
+            return (if Proton_Index (Location, Options, True, Text, Version'Access, Diagnostic) = Remote_Ok
+                    then HTTP_Index_Published else HTTP_Index_Failed);
+         end;
+      elsif Location.Kind = Transport_Google_Drive then
          declare
             Status : constant Remote_Status := Upload_Google_Drive_Object
               (Location, "backup-remote-index-v1", Payload, "text/plain",

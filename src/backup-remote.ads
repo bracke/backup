@@ -139,6 +139,7 @@ package Backup.Remote is
       PCloud_Clean_Recursive : Boolean := False;
       Proton_Drive_API_Base : Ada.Strings.Unbounded.Unbounded_String;
       Proton_Drive_App_Version : Ada.Strings.Unbounded.Unbounded_String;
+      Proton_Drive_Native_Session_File : Ada.Strings.Unbounded.Unbounded_String;
       Proton_Drive_Session_File : Ada.Strings.Unbounded.Unbounded_String;
       Proton_Drive_User_Address : Ada.Strings.Unbounded.Unbounded_String;
    end record;

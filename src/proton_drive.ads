@@ -1,3 +1,5 @@
+private with CryptoLib.Hashes;
+with Ada.Streams;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Strings.Unbounded;
 with Interfaces;
@@ -18,7 +20,8 @@ package Proton_Drive is
       SDK_Operations_Unavailable,
       SDK_HTTP_Failed,
       SDK_Not_Found,
-      SDK_Rate_Limited);
+      SDK_Rate_Limited,
+      SDK_Content_Mismatch);
 
    type Node_Kind is (Node_File, Node_Folder);
 
@@ -357,6 +360,15 @@ package Proton_Drive is
       Diagnostic  : out Ada.Strings.Unbounded.Unbounded_String) return SDK_Status;
 
 private
+   function To_Bytes (Text : String) return Ada.Streams.Stream_Element_Array;
+   function From_Bytes (Data : Ada.Streams.Stream_Element_Array) return String;
+   function Decode_Base64 (Value : String) return Ada.Streams.Stream_Element_Array;
+   function SHA256_Of (Text : String) return CryptoLib.Hashes.SHA256_Digest;
+   function SHA256_Hex (Text : String) return String;
+   function Hex_Text (Text : String) return String;
+   function HMAC_SHA256_Hex (Key : String; Message : String) return String;
+   function JSON_Pair (Name : String; Value : String) return String;
+
    type Client is record
       Config     : Client_Config;
       State      : SDK_Status := SDK_Invalid_Config;

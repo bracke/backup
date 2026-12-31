@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync Documents with Proton Drive
+
+[Service]
+Type=simple
+UMask=0077
+Environment=BACKUP_PROTON_SESSION_KEY_FILE=%h/.config/backup/session-key
+Environment=BACKUP_PROTON_MAILBOX_PASSWORD_FILE=%h/.config/backup/mailbox
+ExecStart=%h/.local/bin/backup --sync-tree --native %h/.config/backup/session --remote protondrive://my-files/Documents %h/Documents %h/.local/state/backup-sync --two-way --watch 300
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

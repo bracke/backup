@@ -94,6 +94,7 @@ begin
      (Job_Path,
       "format=backup-job-v1" & ASCII.LF &
       "name=nightly" & ASCII.LF &
+      "remote_proton_drive_native_session_file=/private/session" & ASCII.LF &
       "source=" & Root & "/src" & ASCII.LF &
       "ignore=" & Root & "/.backupignore" & ASCII.LF &
       "output=" & Root & "/nightly.zip" & ASCII.LF &
@@ -115,6 +116,8 @@ begin
      (Status = Backup.Jobs.Job_Ok,
       "load valid job: " & To_String (Diagnostic));
    Check (To_String (Job.Name) = "nightly", "job name parsed");
+   Check (Job.Remote_Options.Proton_Drive_Native_Session_File = "/private/session",
+          "native Proton session setting parsed");
    Check (Job.Inputs.Length = 1, "job source parsed");
    Check (Job.Ignore_Files.Length = 1, "job ignore parsed");
    Check (Job.Compression = Backup.CLI.Compression_Deflate,

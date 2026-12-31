@@ -20,8 +20,12 @@ backup = "*"
 [[depends-on]]
 hostkit = "*"
 
+[[depends-on]]
+jsonlib = "*"
+
 [[pins]]
 hostkit = { path = "../../hostkit" }
+jsonlib = { path = "../../jsonlib" }
 backup = { path = ".." }
 
 [[pins]]

@@ -31,7 +31,7 @@ alr build
 
 The executable is written to `bin/backup`.
 
-`backup` depends on the sibling `zlib`, `cryptolib`, `ssh_lib`, `httpclient`, `terminal_styles`, and `i18n` crates.
+`backup` depends on the sibling `zlib`, `cryptolib`, `jsonlib`, `ssh_lib`, `httpclient`, `terminal_styles`, and `i18n` crates.
 The ZIP container layout, local headers, central directory records, and ZIP data
 descriptors remain in `backup`; raw Deflate payload writing, size calculation,
 and CRC32 helpers are provided by zlib. Proton Drive metadata hashing/MAC helpers are provided by cryptolib. SSH remote-name parsing is provided by
@@ -88,7 +88,7 @@ The default restore conflict policy remains conservative: existing destination p
 
 ### Remote Operations
 
-`backup` supports `file://`, HTTP, HTTPS, S3-compatible object remotes, Google Drive, pCloud, SSH/SFTP remotes, and a fail-closed Proton Drive SDK layer. SSH and scp-like remote names are resolved through the sibling `ssh_lib` library and use OpenSSH-style host/user/identity/known-host and `ProxyCommand` configuration.
+`backup` supports `file://`, HTTP, HTTPS, S3-compatible object remotes, Google Drive, pCloud, SSH/SFTP remotes, and Proton Drive through experimental native commands, the official CLI or a configured provider. SSH and scp-like remote names are resolved through the sibling `ssh_lib` library and use OpenSSH-style host/user/identity/known-host and `ProxyCommand` configuration.
 
 ```sh
 backup --upload --remote file:///backups/remote/ OUT.zip INPUT
@@ -131,7 +131,7 @@ Remote backends include file, HTTP/HTTPS, S3-compatible storage,
 `pcloud://FOLDER_ID/PREFIX/` pCloud remotes. See `REMOTE_TRANSPORT.md`
 for the full transport contract, HTTP index format, authentication keys,
 retry/timeout semantics, and scheduled remote retention behavior.
-`docs/IDRIVE_E2.md` provides an IDrive e2 S3-compatible configuration example. `docs/PROTON_DRIVE.md` documents the Proton Drive SDK layer and its current fail-closed backend status.  `docs/PCLOUD.md` describes pCloud folder-id and folder-path URL forms, OAuth token setup, the `--pcloud-oauth-url` and config-hinting `--pcloud-oauth-token` helpers, refresh-token setup, troubleshooting, and provider-specific behavior. pCloud remotes use `pcloud_region=auto/us/eu` or `pcloud_api_base=https://api.pcloud.com` / `https://eapi.pcloud.com` for explicit account-region selection plus `pcloud_access_token`, `pcloud_access_token_file`, `pcloud_access_token_env`, or refresh-token keys; `pcloud_large_upload_threshold=BYTES` selects the streamed large-upload path, `pcloud_upload_progress=true` sends pCloud upload progress hashes, `pcloud_poll_progress=true` polls `uploadprogress`, `pcloud_check_quota=true` enables quota preflight, `pcloud_create_parents=true` creates missing path parents, `pcloud_token_cache_file=PATH` stores refreshed tokens, `--pcloud-check` validates token/region/quota/namespace settings, and `--pcloud-clean-temp` removes stale backup-managed pCloud upload temporaries.
+`docs/IDRIVE_E2.md` provides an IDrive e2 S3-compatible configuration example. For experimental CLI-free login and transfers, see [unattended jobs](docs/PROTON_DRIVE.md#unattended-jobs-without-the-cli), [folder sync](docs/PROTON_DRIVE.md#sync-a-directory), [native Proton uploads](docs/PROTON_DRIVE.md#upload-without-the-proton-drive-cli) and [single-archive sync](docs/PROTON_DRIVE.md#sync-one-local-zip-to-my-files). For the CLI adapter, install the official `proton-drive` CLI, run `backup --proton-drive-login`, then use `--remote protondrive://my-files/backups/`. See [docs/PROTON_DRIVE.md](docs/PROTON_DRIVE.md) for resumable transfers and existing provider configurations.  `docs/PCLOUD.md` describes pCloud folder-id and folder-path URL forms, OAuth token setup, the `--pcloud-oauth-url` and config-hinting `--pcloud-oauth-token` helpers, refresh-token setup, troubleshooting, and provider-specific behavior. pCloud remotes use `pcloud_region=auto/us/eu` or `pcloud_api_base=https://api.pcloud.com` / `https://eapi.pcloud.com` for explicit account-region selection plus `pcloud_access_token`, `pcloud_access_token_file`, `pcloud_access_token_env`, or refresh-token keys; `pcloud_large_upload_threshold=BYTES` selects the streamed large-upload path, `pcloud_upload_progress=true` sends pCloud upload progress hashes, `pcloud_poll_progress=true` polls `uploadprogress`, `pcloud_check_quota=true` enables quota preflight, `pcloud_create_parents=true` creates missing path parents, `pcloud_token_cache_file=PATH` stores refreshed tokens, `--pcloud-check` validates token/region/quota/namespace settings, and `--pcloud-clean-temp` removes stale backup-managed pCloud upload temporaries.
 
 ### Catalog Operations
 

@@ -9,6 +9,7 @@ with Ada.Text_IO;
 with Project_Tools.Files;
 
 with Backup.Remote;
+with Proton_Drive;
 
 with GNAT.OS_Lib;
 with GNAT.SHA1;
@@ -872,7 +873,30 @@ procedure Backup_HTTP_Remote_Live_Tests is
                  or else Header_Value (Request_Headers, "Authorization") =
                    "Bearer refreshed-pcloud-token";
             begin
-               if (Starts_With (P, "/s3-bucket/") or else Virtual_S3)
+               if P = "/proton/auth/refresh" and then M = "POST" then
+                  if Header_Value (Request_Headers, "Authorization") = "Bearer rejected" then
+                     Send_Response (Peer, "200 OK", "{""uid"":""other"",""access_token"":""wrong""}");
+                  elsif To_String (Payload) = "refresh_token=old" then
+                     Send_Response (Peer, "200 OK",
+                                    "{""uid"":""u"",""access_token"":""fresh"",""refresh_token"":""rotated""}");
+                  elsif To_String (Payload) = "refresh_token=rotated" then
+                     Send_Response (Peer, "200 OK",
+                                    "{""uid"":""u"",""access_token"":""rejected""}");
+                  else
+                     Send_Response (Peer, "401 Unauthorized");
+                  end if;
+               elsif Starts_With (P, "/proton/shares/") then
+                  if P = "/proton/shares/share/files/forbidden" then
+                     Send_Response (Peer, "403 Forbidden");
+                  elsif P = "/proton/shares/share/files/archive"
+                    and then M = "DELETE"
+                    and then Header_Value (Request_Headers, "Authorization") = "Bearer fresh"
+                  then
+                     Send_Response (Peer, "204 No Content");
+                  else
+                     Send_Response (Peer, "401 Unauthorized");
+                  end if;
+               elsif (Starts_With (P, "/s3-bucket/") or else Virtual_S3)
                  and then not S3_Auth_OK
                then
                   Send_Response (Peer, "403 Forbidden");
@@ -1638,6 +1662,52 @@ begin
    Write_File (Secure_Local, "secure archive" & ASCII.LF);
 
    Server.Ready (Port);
+   declare
+      use type Proton_Drive.SDK_Status;
+      Path : constant String := Root & "/proton.json";
+      Config : constant Proton_Drive.Client_Config :=
+        (App_Version  => To_Unbounded_String ("external-drive-backup@0.1.0-alpha"),
+         API_Base     => To_Unbounded_String (Proton_Drive.Default_API_Base),
+         Session_File => To_Unbounded_String (Path),
+         User_Address => To_Unbounded_String ("user@example.com"),
+         Share_Id     => To_Unbounded_String ("share"));
+      Client : Proton_Drive.Client;
+      Saved : Proton_Drive.Session_Info;
+   begin
+      Write_File
+        (Path, "{""uid"":""u"",""access_token"":""expired"",""refresh_token"":""old""," &
+         """address_id"":""a"",""address_key_id"":""k"",""address_key_material"":""key""," &
+         """metadata_key_id"":""m"",""metadata_hmac_key"":""secret"",""custom"":42," &
+         """proton_drive_operation_base_url"":""http://127.0.0.1:" & Image (Port) & "/proton""}");
+      Client := Proton_Drive.Create (Config, Diagnostic);
+      Check (Proton_Drive.Ready (Client), "Proton provider ready " & To_String (Diagnostic));
+      Check (Proton_Drive.Delete_Node (Client, "forbidden", Diagnostic) = Proton_Drive.SDK_Provider_Missing
+             and then Ada.Strings.Fixed.Index (Read_Text_File (Path), "expired") > 0,
+             "Proton 403 leaves tokens unchanged");
+      for Attempt in 1 .. 2 loop
+         Check (Proton_Drive.Delete_Node (Client, "archive", Diagnostic) = Proton_Drive.SDK_Ok,
+                "Proton retry and reuse of refreshed credentials");
+      end loop;
+      Check (Proton_Drive.Load_Session (Path, Saved, Diagnostic) = Proton_Drive.SDK_Ok
+             and then Saved.Access_Token = "fresh" and then Saved.Refresh_Token = "rotated"
+             and then Ada.Strings.Fixed.Index (Read_Text_File (Path), """custom"":42") > 0,
+             "Proton persists rotated tokens and preserves custom fields");
+      Check (Proton_Drive.Delete_Node (Client, "denied", Diagnostic) = Proton_Drive.SDK_Provider_Missing
+             and then Proton_Drive.Load_Session (Path, Saved, Diagnostic) = Proton_Drive.SDK_Ok
+             and then Saved.Access_Token = "rejected" and then Saved.Refresh_Token = "rotated",
+             "Proton stops after a second 401 and keeps an omitted refresh token");
+      Check (Proton_Drive.Delete_Node (Client, "denied", Diagnostic) = Proton_Drive.SDK_Provider_Missing
+             and then Ada.Strings.Fixed.Index (To_String (Diagnostic), "identity") > 0
+             and then not Ada.Directories.Exists (Path & ".refresh")
+             and then Proton_Drive.Load_Session (Path, Saved, Diagnostic) = Proton_Drive.SDK_Ok
+             and then Saved.Access_Token = "rejected",
+             "Proton rejects a changed refresh identity without replacing the session");
+      Check (not Proton_Drive.Wire_Response_Valid
+               ("refresh", "{""uid"":""u"",""access_token"":null}")
+             and then not Proton_Drive.Wire_Response_Valid
+               ("refresh", "{""uid"":""u"",""access_token"":""fresh"",""refresh_token"":false}"),
+             "Proton refresh requires string tokens");
+   end;
    URL := To_Unbounded_String ("http://127.0.0.1:" & Image (Port) & "/backups/");
 
    Status := Backup.Remote.Upload_Archive

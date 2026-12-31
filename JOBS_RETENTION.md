@@ -76,6 +76,8 @@ format=backup-job-v1
 | `retention` | no | see below | Retention policy. Default is `none`. |
 | `schedule` | no | see below | Parsed scheduling metadata. It does not cause background execution by itself. |
 
+For [native Proton Drive jobs](docs/PROTON_DRIVE.md#unattended-jobs-without-the-cli), set `remote=protondrive://my-files/backups/`, `remote_proton_drive_native_session_file=/absolute/path/to/session` and `upload_after=true` or `sync_after=true`. The scheduler needs both credential file variables.
+
 ## Example job file
 
 ```text

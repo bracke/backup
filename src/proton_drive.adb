@@ -1,9 +1,13 @@
+with Backup.Platform;
+with GNAT.OS_Lib;
+with GNAT.Regpat;
+with Hostkit.Fs;
 with Ada.Directories;
-with Ada.Streams;
 with Ada.Streams.Stream_IO;
 with Ada.Strings.Fixed;
 with Ada.Text_IO;
 
+with Http_Client.Auth;
 with Http_Client.Clients;
 with Http_Client.Errors;
 with Http_Client.Headers;
@@ -16,7 +20,6 @@ with Http_Client.URI;
 with CryptoLib.BCrypt_PBKDF;
 with CryptoLib.ChaCha20_Poly1305;
 with CryptoLib.Errors;
-with CryptoLib.Hashes;
 with CryptoLib.Macs;
 with Project_Tools.JSON;
 
@@ -54,6 +57,8 @@ package body Proton_Drive is
             return "Proton Drive SDK HTTP request failed";
          when SDK_Not_Found =>
             return "Proton Drive node was not found";
+         when SDK_Content_Mismatch =>
+            return "Local file differs from the verified Proton Drive content";
          when SDK_Rate_Limited =>
             return "Proton Drive request was rate limited";
       end case;
@@ -219,9 +224,26 @@ package body Proton_Drive is
       return To_String (Result);
    end Hex_HMAC_SHA256;
 
+   function SHA256_Of (Text : String) return CryptoLib.Hashes.SHA256_Digest is
+      Context : CryptoLib.Hashes.SHA256_Context;
+      Pos : Positive := Text'First;
+   begin
+      CryptoLib.Hashes.Initialize_SHA256 (Context);
+      while Pos <= Text'Last loop
+         declare
+            Last : constant Positive := Pos + Natural'Min (Text'Last - Pos, 65_535);
+         begin
+            CryptoLib.Hashes.Update (Context, To_Bytes (Text (Pos .. Last)));
+            exit when Last = Text'Last;
+            Pos := Last + 1;
+         end;
+      end loop;
+      return CryptoLib.Hashes.Finalize (Context);
+   end SHA256_Of;
+
    function SHA256_Hex (Text : String) return String is
    begin
-      return Hex_SHA256 (CryptoLib.Hashes.SHA256 (To_Bytes (Text)));
+      return Hex_SHA256 (SHA256_Of (Text));
    end SHA256_Hex;
 
    function HMAC_SHA256_Hex (Key : String; Message : String) return String is
@@ -242,6 +264,41 @@ package body Proton_Drive is
       end loop;
       return Result;
    end From_Bytes;
+
+   function Decode_Base64 (Value : String) return Ada.Streams.Stream_Element_Array is
+      use Ada.Streams;
+      subtype Offset is Stream_Element_Offset;
+      Alphabet : constant String := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      Data : Stream_Element_Array (1 .. Offset (Value'Length / 4 * 3));
+      Last : Offset := 0;
+      Bits, Acc : Natural := 0;
+   begin
+      if Value'Length mod 4 /= 0 then
+         raise Constraint_Error;
+      end if;
+      for Ch of Value loop
+         exit when Ch = '=';
+         declare
+            Digit : constant Natural := Ada.Strings.Fixed.Index (Alphabet, [1 => Ch]);
+         begin
+            if Digit = 0 then
+               raise Constraint_Error;
+            end if;
+            Acc := Acc * 64 + Digit - 1;
+            Bits := Bits + 6;
+            if Bits >= 8 then
+               Bits := Bits - 8;
+               Last := Last + 1;
+               Data (Last) := Stream_Element (Acc / 2 ** Bits);
+               Acc := Acc mod 2 ** Bits;
+            end if;
+         end;
+      end loop;
+      if Http_Client.Auth.Base64_Encode (From_Bytes (Data (1 .. Last))) /= Value then
+         raise Constraint_Error;
+      end if;
+      return Data (1 .. Last);
+   end Decode_Base64;
 
    function Hex_Value (Ch : Character) return Natural;
 
@@ -1058,7 +1115,7 @@ package body Proton_Drive is
       return Code = 200 or else Code = 202 or else Code = 204 or else (For_Upload and then Code = 201);
    end HTTP_Status_OK;
 
-   function Execute_HTTP
+   function Execute_Once
      (Item       : Client;
       Method     : Http_Client.Types.Method_Name;
       URL        : String;
@@ -1151,7 +1208,7 @@ package body Proton_Drive is
       end if;
       Diagnostic := Null_Unbounded_String;
       return SDK_Ok;
-   end Execute_HTTP;
+   end Execute_Once;
 
    function Read_Text_File (Path : String) return String is
       File : Ada.Text_IO.File_Type;
@@ -1796,12 +1853,41 @@ package body Proton_Drive is
       return To_String (Text);
    end Session_Descriptor_Text;
 
+   --  Keep provider-specific fields and their JSON types intact. Only edit
+   --  unambiguous string fields in the flat session descriptor.
+   function Token_Position (Text, Name : String) return GNAT.Regpat.Match_Location is
+      use GNAT.Regpat;
+      Pattern : constant Pattern_Matcher :=
+        Compile ("""" & Name & """\s*:\s*(""(\\.|[^""\\])*"")");
+      Matches : Match_Array (0 .. 2);
+   begin
+      Match (Pattern, Text, Matches);
+      if Matches (1) = No_Match
+        or else Match (Pattern, Text (Matches (1).Last + 1 .. Text'Last))
+      then
+         return No_Match;
+      end if;
+      return Matches (1);
+   end Token_Position;
+
    function Wire_Response_Valid
      (Operation : String;
       Response  : String) return Boolean
    is
+      use type GNAT.Regpat.Match_Location;
+      function Valid_Token (Name : String) return Boolean is
+         Value : constant String := Project_Tools.JSON.Object_Field_Value (Response, Name);
+      begin
+         return Value'Length > 0
+           and then (for all Ch of Value => Ch > ' ' and then Ch /= ASCII.DEL)
+           and then Token_Position (Response, Name) /= GNAT.Regpat.No_Match;
+      end Valid_Token;
    begin
-      if Operation = "refresh" or else Operation = "login"
+      if Operation = "refresh" then
+         return Valid_Token ("uid") and then Valid_Token ("access_token")
+           and then (Ada.Strings.Fixed.Index (Response, """refresh_token""") = 0
+                     or else Valid_Token ("refresh_token"));
+      elsif Operation = "login"
         or else Operation = "mfa" or else Operation = "session_bootstrap"
       then
          return Project_Tools.JSON.Field_Value (Response, "access_token")'Length > 0
@@ -1927,7 +2013,7 @@ package body Proton_Drive is
             & "h_token");
          return SDK_Provider_Missing;
       end if;
-      Status := Execute_HTTP
+      Status := Execute_Once
         (Dummy_Client, Http_Client.Types.POST, URL,
          "refresh_token=" & Percent_Encode (To_String (Session.Refresh_Token)),
          "application/x-www-form-urlencoded", Response_Text, Code, Diagnostic);
@@ -1939,17 +2025,147 @@ package body Proton_Drive is
          return SDK_HTTP_Failed;
       end if;
       declare
-         Token : constant String := Project_Tools.JSON.Field_Value (To_String (Response_Text), "access_token");
+         function Field (Name : String) return String is
+           (Project_Tools.JSON.Object_Field_Value (To_String (Response_Text), Name));
+         Token : constant String := Field ("access_token");
+         Rotated : constant String := Field ("refresh_token");
       begin
-         if Token'Length = 0 then
-            Diagnostic := To_Unbounded_String
-              ("Proton Drive refresh response did not include access_token");
+         if Field ("uid") /= To_String (Session.UID)
+           or else (Field ("address_id")'Length > 0
+                    and then Field ("address_id") /= To_String (Session.Address_Id))
+         then
+            Diagnostic := To_Unbounded_String ("Proton Drive refresh changed session identity");
             return SDK_Provider_Missing;
          end if;
          Updated.Access_Token := To_Unbounded_String (Token);
+         if Rotated'Length > 0 then
+            Updated.Refresh_Token := To_Unbounded_String (Rotated);
+         end if;
       end;
       return SDK_Ok;
    end Refresh_Session;
+
+   function Renew (Item : in out Client; Diagnostic : out Unbounded_String) return SDK_Status is
+      use GNAT.OS_Lib;
+      use type GNAT.Regpat.Match_Location;
+      Save_Failed : exception;
+      Path : constant String := To_String (Item.Config.Session_File);
+      Temp : constant String := Path & ".refresh";
+      FD : File_Descriptor := Invalid_FD;
+      Updated : Session_Info;
+      Result : SDK_Status;
+      OK : Boolean;
+
+      procedure Discard is
+      begin
+         if FD /= Invalid_FD then
+            Close (FD);
+         end if;
+         Delete_File (Temp, OK);
+      end Discard;
+   begin
+      --  Reserve the replacement before consuming a possibly single-use token.
+      if not Hostkit.Fs.Is_Link (Path) then
+         FD := Create_New_File (Temp, Binary);
+      end if;
+      if FD = Invalid_FD then
+         Diagnostic := To_Unbounded_String ("Proton Drive session is busy or cannot be replaced");
+         return SDK_Provider_Missing;
+      end if;
+      declare
+         Original : constant String := Read_Text_File (Path);
+         Access_Pos : constant GNAT.Regpat.Match_Location := Token_Position (Original, "access_token");
+         Refresh_Pos : constant GNAT.Regpat.Match_Location := Token_Position (Original, "refresh_token");
+         Text : Unbounded_String := To_Unbounded_String (Original);
+
+         procedure Substitute (Pos : GNAT.Regpat.Match_Location; Value : Unbounded_String) is
+         begin
+            Replace_Slice (Text, Pos.First, Pos.Last, '"' & JSON_Escape (To_String (Value)) & '"');
+         end Substitute;
+      begin
+         if Access_Pos = GNAT.Regpat.No_Match or else Refresh_Pos = GNAT.Regpat.No_Match
+           or else not Backup.Platform.Set_Permissions (Temp, 8#600#)
+           or else Project_Tools.JSON.Object_Field_Value (Original, "access_token") /=
+             To_String (Item.Session.Access_Token)
+           or else Project_Tools.JSON.Object_Field_Value (Original, "refresh_token") /=
+             To_String (Item.Session.Refresh_Token)
+         then
+            raise Save_Failed;
+         end if;
+         Result := Refresh_Session (Item.Config, Item.Session, Updated, Diagnostic);
+         if Result /= SDK_Ok then
+            Discard;
+            return Result;
+         end if;
+         --  Replace from right to left so offsets remain valid.
+         if Access_Pos.First > Refresh_Pos.First then
+            Substitute (Access_Pos, Updated.Access_Token);
+            Substitute (Refresh_Pos, Updated.Refresh_Token);
+         else
+            Substitute (Refresh_Pos, Updated.Refresh_Token);
+            Substitute (Access_Pos, Updated.Access_Token);
+         end if;
+         declare
+            Data : constant String := To_String (Text) & ASCII.LF;
+         begin
+            if Write (FD, Data'Address, Data'Length) /= Data'Length then
+               raise Save_Failed;
+            end if;
+         end;
+         Close (FD, OK);
+         FD := Invalid_FD;
+         if not OK or else Read_Text_File (Path) /= Original
+           or else not Hostkit.Fs.Replace_File (Temp, Path)
+         then
+            raise Save_Failed;
+         end if;
+      exception
+         when others =>
+            Discard;
+            Diagnostic := To_Unbounded_String ("Proton Drive session could not be updated safely");
+            return SDK_Provider_Missing;
+      end;
+      Item.Session := Updated;
+      return SDK_Ok;
+   end Renew;
+
+   function Execute_HTTP
+     (Item         : Client;
+      Method       : Http_Client.Types.Method_Name;
+      URL          : String;
+      Payload      : String;
+      Content_Type : String;
+      Response     : out Unbounded_String;
+      Code         : out Natural;
+      Diagnostic   : out Unbounded_String) return SDK_Status
+   is
+      Current : Client := Item;
+      Result : SDK_Status;
+
+      function Send return SDK_Status is
+        (Execute_Once (Current, Method, URL, Payload, Content_Type, Response, Code, Diagnostic));
+   begin
+      --  Earlier chunks or operations on this client may have rotated tokens.
+      Code := 0;
+      Response := Null_Unbounded_String;
+      Result := Load_Session (To_String (Item.Config.Session_File), Current.Session, Diagnostic);
+      if Result /= SDK_Ok then
+         return Result;
+      elsif Current.Session.UID /= Item.Session.UID or else Current.Session.Address_Id /= Item.Session.Address_Id then
+         Diagnostic := To_Unbounded_String ("Proton Drive session identity changed");
+         return SDK_Provider_Missing;
+      end if;
+      Result := Send;
+      if Code = 401 and then Length (Current.Session.Refresh_Token) > 0
+        and then Auth_Operation_Template (Item.Config, "refresh")'Length > 0
+      then
+         Result := Renew (Current, Diagnostic);
+         if Result = SDK_Ok then
+            return Send;
+         end if;
+      end if;
+      return Result;
+   end Execute_HTTP;
 
    function Execute_Auth_Operation
      (Config     : Client_Config;
@@ -1978,7 +2194,7 @@ package body Proton_Drive is
               & "_url or provider operation base");
          return SDK_Provider_Missing;
       end if;
-      Status := Execute_HTTP
+      Status := Execute_Once
         (Dummy_Client, Http_Client.Types.POST, URL,
          Auth_Request_Envelope (Request), "application/json",
          Response_Text, Code, Diagnostic);

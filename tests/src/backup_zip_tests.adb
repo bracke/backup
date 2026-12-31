@@ -368,12 +368,22 @@ procedure Backup_Zip_Tests is
                          Decimal_Natural (Natural (Method_Id))));
                Check (U32_At (Zip_Data, Central + 24) = 17_000,
                       Method_Name & " central uncompressed size is original size");
-               Check (U32_At (Zip_Data, Descriptor) = 16#0807_4B50#,
-                      Method_Name & " descriptor signature is present");
-               Check (U32_At (Zip_Data, Descriptor + 8) = CSize,
-                      Method_Name & " descriptor compressed size matches central");
-               Check (U32_At (Zip_Data, Descriptor + 12) = 17_000,
-                      Method_Name & " descriptor uncompressed size matches central");
+               if (Flags and 8) = 0 then
+                  Check (Descriptor = Central, Method_Name & " payload ends at the central directory");
+                  Check (U32_At (Zip_Data, Local + 14) = U32_At (Zip_Data, Central + 16),
+                         Method_Name & " local checksum matches central");
+                  Check (U32_At (Zip_Data, Local + 18) = CSize,
+                         Method_Name & " local compressed size matches central");
+                  Check (U32_At (Zip_Data, Local + 22) = 17_000,
+                         Method_Name & " local uncompressed size matches central");
+               else
+                  Check (U32_At (Zip_Data, Descriptor) = 16#0807_4B50#,
+                         Method_Name & " descriptor signature is present");
+                  Check (U32_At (Zip_Data, Descriptor + 8) = CSize,
+                         Method_Name & " descriptor compressed size matches central");
+                  Check (U32_At (Zip_Data, Descriptor + 12) = 17_000,
+                         Method_Name & " descriptor uncompressed size matches central");
+               end if;
             end;
          end if;
       end;
@@ -612,7 +622,7 @@ begin
      (Backup.Zip.Zstd, "Zstd", 93,
       Central_Method_Message => "Zstd central header uses method 93");
    Check_External_Method_Creation
-     (Backup.Zip.LZMA, "LZMA", 14, 10,
+     (Backup.Zip.LZMA, "LZMA", 14, 0,
       Central_Method_Message => "LZMA central header uses method 14");
 
    declare

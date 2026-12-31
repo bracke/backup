@@ -70,25 +70,10 @@ package body Backup.Zip is
       end case;
    end Method_Number;
 
-   function General_Purpose_Flags
-     (Method              : Compression_Method;
-      Use_Data_Descriptor : Boolean) return Unsigned_16
-   is
-      Flags : Unsigned_16 := 0;
-   begin
-      if Method = LZMA then
-         --  ZIP LZMA payloads produced by 7z use bit 1 to advertise the EOS
-         --  marker.  Preserve that method-level contract when rewrapping the
-         --  compressed member payload into backup's archive writer.
-         Flags := Flags or 2;
-      end if;
-
-      if Use_Data_Descriptor then
-         Flags := Flags or 8;
-      end if;
-
-      return Flags;
-   end General_Purpose_Flags;
+   --  The native ZIP LZMA encoder omits the optional end marker. Leave
+   --  bit 1 clear in both headers so readers use the uncompressed size.
+   function General_Purpose_Flags (Use_Data_Descriptor : Boolean) return Unsigned_16 is
+     (if Use_Data_Descriptor then 8 else 0);
 
    procedure Dos_Time_And_Date
      (Path     : Backup.Paths.File_System_Path;
@@ -568,46 +553,6 @@ package body Backup.Zip is
          return Write_Output_Error;
    end Write_Zlib_Bytes;
 
-   function Copy_Source_External
-     (Path              : Backup.Paths.File_System_Path;
-      Method_Kind       : Compression_Method;
-      Output            : in out File_Type;
-      Crc               : out Unsigned_32;
-      Uncompressed_Size : out Unsigned_64;
-      Compressed_Size   : out Unsigned_64)
-      return Write_Result
-   is
-      Status : Zlib.Status_Code := Zlib.Ok;
-      Method : Unsigned_16 := 0;
-      Requested_Method : constant Unsigned_16 := Method_Number (Method_Kind);
-      Method_Name : constant String :=
-        Zlib.ZIP_External_Method_Name (Requested_Method);
-      Payload : constant Zlib.Byte_Array :=
-        Zlib.Compress_ZIP_External_File
-          (Input_Path        => Backup.Paths.To_String (Path),
-           Method_Name       => Method_Name,
-           Method            => Method,
-           Crc32             => Crc,
-           Uncompressed_Size => Uncompressed_Size,
-           Status            => Status);
-   begin
-      if not Zlib.Is_ZIP_External_Method (Requested_Method)
-        or else Status /= Zlib.Ok
-        or else Method_Name = ""
-        or else Method /= Requested_Method
-      then
-         Compressed_Size := 0;
-         return
-           (if Status = Zlib.Input_File_Error then
-               Write_Unreadable_Source
-            else
-               Write_Compression_Failed);
-      end if;
-
-      Compressed_Size := Unsigned_64 (Payload'Length);
-      return Write_Zlib_Bytes (Payload, Output);
-   end Copy_Source_External;
-
    function Name_Is_Valid (Name : String) return Boolean is
       Status : constant Backup.Paths.Validation_Status :=
         Backup.Paths.Validate_Archive_Fragment (Name);
@@ -784,7 +729,7 @@ package body Backup.Zip is
                             45
                          else
                             20));
-      Write_U16 (Output, General_Purpose_Flags (Method, Use_Data_Descriptor));
+      Write_U16 (Output, General_Purpose_Flags (Use_Data_Descriptor));
       Write_U16 (Output, Method_Number (Method));
       Write_U16 (Output, Dos_Time);
       Write_U16 (Output, Dos_Date);
@@ -813,6 +758,54 @@ package body Backup.Zip is
            (Output, Compressed_Size, Uncompressed_Size);
       end if;
    end Write_Local_Header;
+
+   function Copy_Source_External
+     (Path              : Backup.Paths.File_System_Path;
+      Method_Kind       : Compression_Method;
+      Name              : String;
+      Dos_Time, Dos_Date : Unsigned_16;
+      Output            : in out File_Type;
+      Crc               : out Unsigned_32;
+      Uncompressed_Size : out Unsigned_64;
+      Compressed_Size   : out Unsigned_64)
+      return Write_Result
+   is
+      Status : Zlib.Status_Code := Zlib.Ok;
+      Method : Unsigned_16 := 0;
+      Requested_Method : constant Unsigned_16 := Method_Number (Method_Kind);
+      Method_Name : constant String :=
+        Zlib.ZIP_External_Method_Name (Requested_Method);
+      Payload : constant Zlib.Byte_Array :=
+        Zlib.Compress_ZIP_External_File
+          (Input_Path        => Backup.Paths.To_String (Path),
+           Method_Name       => Method_Name,
+           Method            => Method,
+           Crc32             => Crc,
+           Uncompressed_Size => Uncompressed_Size,
+           Status            => Status);
+   begin
+      if not Zlib.Is_ZIP_External_Method (Requested_Method)
+        or else Status /= Zlib.Ok
+        or else Method_Name = ""
+        or else Method /= Requested_Method
+      then
+         Compressed_Size := 0;
+         return
+           (if Status = Zlib.Input_File_Error then
+               Write_Unreadable_Source
+            else
+               Write_Compression_Failed);
+      end if;
+
+      Compressed_Size := Unsigned_64 (Payload'Length);
+      if Method_Kind = LZMA then
+         --  Without an end marker, streaming readers need both sizes
+         --  before the first byte of the compressed member.
+         Write_Local_Header (Output, Name, Crc, Method_Kind, Compressed_Size, Uncompressed_Size,
+                             Dos_Time, Dos_Date, Use_Data_Descriptor => False);
+      end if;
+      return Write_Zlib_Bytes (Payload, Output);
+   end Copy_Source_External;
 
    procedure Write_Data_Descriptor
      (Output            : in out File_Type;
@@ -867,7 +860,7 @@ package body Backup.Zip is
                          else
                             20));
       Write_U16
-        (Output, General_Purpose_Flags (Item.Method, Item.Method /= Stored));
+        (Output, General_Purpose_Flags (Item.Method not in Stored | LZMA));
       Write_U16 (Output, Method_Number (Item.Method));
       Write_U16 (Output, Item.Dos_Time);
       Write_U16 (Output, Item.Dos_Date);
@@ -1052,11 +1045,13 @@ package body Backup.Zip is
                Entry_Xattrs := Null_Unbounded_String;
             end if;
 
-            Write_Local_Header
-              (Output, Name, Crc, Item.Method,
-               Compressed_Size_64, Size_64,
-               Entry_Dos_Time, Entry_Dos_Date,
-               Use_Data_Descriptor => Item.Method /= Stored);
+            if Item.Method /= LZMA then
+               Write_Local_Header
+                 (Output, Name, Crc, Item.Method,
+                  Compressed_Size_64, Size_64,
+                  Entry_Dos_Time, Entry_Dos_Date,
+                  Use_Data_Descriptor => Item.Method /= Stored);
+            end if;
             if Item.Method = Stored then
                if Item.Generated or else Item.Kind /= Source_File then
                   Status := Copy_Content (Item.Content, Output);
@@ -1087,11 +1082,11 @@ package body Backup.Zip is
                         return Write_Unsupported_Entry;
                      end if;
                      Status := Copy_Source_External
-                       (Item.Source_Path, Item.Method, Output, Crc,
-                        Size_64, Compressed_Size_64);
+                       (Item.Source_Path, Item.Method, Name, Entry_Dos_Time, Entry_Dos_Date,
+                        Output, Crc, Size_64, Compressed_Size_64);
                end case;
 
-               if Status = Write_Ok then
+               if Status = Write_Ok and then Item.Method /= LZMA then
                   Write_Data_Descriptor
                     (Output, Crc, Compressed_Size_64, Size_64);
                end if;

@@ -979,6 +979,15 @@ begin
    Verify_OK (LZMA_ZIP64_Zip, "LZMA ZIP64 archive");
 
    if Seven_Zip_Available then
+      declare
+         use Project_Tools.Processes;
+         Args : constant Argument_Vectors.Vector :=
+           Arguments ([Argument ("t"), Argument ("-bso0"), Argument (LZMA_Zip)]);
+      begin
+         Check (Run_Status ("Test ZIP LZMA", Ada.Directories.Current_Directory,
+                            Locate_Command ("7z"), Args, Quiet => True) = 0,
+                "7-Zip accepts the native LZMA local header and payload");
+      end;
       Write_Seven_Zip_Method_Zip (BZip2_Zip, "BZip2", "bzip2.txt", "bzip2 payload" & [1 .. 4096 => 'b']);
       Verify_OK (BZip2_Zip, "bzip2 ZIP archive");
    end if;

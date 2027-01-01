@@ -884,9 +884,9 @@ begin
    Require_Text ("docs/PCLOUD.md", "permission-hardened to mode `0600`");
    Require_Text ("docs/PCLOUD.md", "best-effort live `uploadprogress` monitor");
    Require_Text ("docs/PCLOUD.md", "Native Windows builds keep the atomic temp-and-rename write path");
-   Require_Text ("docs/PCLOUD.md", "icacls.exe /inheritance:r /grant:r CURRENT_USER:(R,W)");
-   Require_Text ("src/windows/backup-platform.adb", "icacls.exe");
-   Require_Text ("src/windows/backup-platform.adb", "User & "":(R,W)""");
+   Require_Text ("docs/PCLOUD.md", "an access list for the current Windows user alone");
+   Require_Text ("src/windows/backup-platform.adb", "Hostkit.Private_Paths.Ensure_Directory (Path)");
+   Require_Text ("src/windows/backup-platform.adb", "Hostkit.Private_Paths.Restrict_Open_File");
    Require_Text ("docs/PCLOUD.md", "Backup does not manage pCloud revision history");
    Require_Text ("docs/PCLOUD.md", "matching temporary object is published with `renamefile`");
    Require_Text ("src/backup-remote.ads", "PCloud_Region");

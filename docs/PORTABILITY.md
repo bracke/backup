@@ -14,7 +14,7 @@ Stored symlink entries are restored only when `--symlinks=store-link` is selecte
 
 If a target platform, mount option, or permission set rejects an ownership, mode, xattr, or ACL operation, restore continues after writing and validating file contents. This keeps archives usable on Windows and other non-POSIX targets, while preserving richer metadata on Linux filesystems that support it.
 
-For secret cache files, backup maps owner-only mode requests to the closest platform primitive. Unix-like builds call `chmod`; native Windows builds use `icacls.exe` for `0600` token-cache writes and return unsupported for other POSIX-style modes.
+For secret cache files, backup maps owner-only mode requests to the closest platform primitive. Unix-like builds call `chmod`; native Windows builds use `hostkit` to give a file (`0600`) or a folder (`0700`) to the current user alone, as owner and in its access list, and return unsupported for other POSIX-style modes.
 
 ## Build Source Selection
 

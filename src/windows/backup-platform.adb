@@ -1,32 +1,12 @@
-with Ada.Environment_Variables;
 with Ada.Text_IO;
 with GNAT.OS_Lib;
 
 with Hostkit.Fs;
+with Hostkit.Private_Paths;
 
 package body Backup.Platform is
    use Ada.Strings.Unbounded;
    use type Interfaces.Unsigned_32;
-
-   function Windows_User_Name return String is
-   begin
-      if Ada.Environment_Variables.Exists ("USERDOMAIN")
-        and then Ada.Environment_Variables.Exists ("USERNAME")
-        and then Ada.Environment_Variables.Value ("USERDOMAIN")'Length > 0
-        and then Ada.Environment_Variables.Value ("USERNAME")'Length > 0
-      then
-         return Ada.Environment_Variables.Value ("USERDOMAIN") & "\" &
-           Ada.Environment_Variables.Value ("USERNAME");
-      elsif Ada.Environment_Variables.Exists ("USERNAME")
-        and then Ada.Environment_Variables.Value ("USERNAME")'Length > 0
-      then
-         return Ada.Environment_Variables.Value ("USERNAME");
-      end if;
-      return "";
-   exception
-      when others =>
-         return "";
-   end Windows_User_Name;
 
    function Prompt_Password return String is
       Line : String (1 .. 1024);
@@ -92,39 +72,28 @@ package body Backup.Platform is
       Mode : Interfaces.Unsigned_32)
       return Boolean
    is
-      User : constant String := Windows_User_Name;
-      Status : Integer;
    begin
-      if Path'Length = 0 or else User'Length = 0 then
-         return False;
-      end if;
-
+      --  Made private by Hostkit, the owner included: what an elevated process
+      --  makes belongs to Administrators, which no access list changes, and
+      --  Hostkit.Metadata.Private_To_Current_User then calls it not private.
       if Mode = 8#600# then
          declare
-            Args : constant GNAT.OS_Lib.Argument_List :=
-              [new String'(Path),
-               new String'("/inheritance:r"),
-               new String'("/grant:r"),
-               new String'(User & ":(R,W)")];
+            use type GNAT.OS_Lib.File_Descriptor;
+            File : constant GNAT.OS_Lib.File_Descriptor := GNAT.OS_Lib.Open_Read (Path, GNAT.OS_Lib.Binary);
+            Done : Boolean;
          begin
-            Status := GNAT.OS_Lib.Spawn ("icacls.exe", Args);
-            return Status = 0;
+            if File = GNAT.OS_Lib.Invalid_FD then
+               return False;
+            end if;
+            Done := Hostkit.Private_Paths.Restrict_Open_File (Integer (File));
+            GNAT.OS_Lib.Close (File);
+            return Done;
          end;
-      end if;
       --  A folder of the user's own: what is made in it takes the same access.
-      if Mode = 8#700# then
-         declare
-            Args : constant GNAT.OS_Lib.Argument_List :=
-              [new String'(Path),
-               new String'("/inheritance:r"),
-               new String'("/grant:r"),
-               new String'(User & ":(OI)(CI)(F)")];
-         begin
-            Status := GNAT.OS_Lib.Spawn ("icacls.exe", Args);
-            return Status = 0;
-         end;
+      --  Ensure_Directory would make a missing one, which is no permission set.
+      elsif Mode = 8#700# then
+         return GNAT.OS_Lib.Is_Directory (Path) and then Hostkit.Private_Paths.Ensure_Directory (Path);
       end if;
-
       return False;
    exception
       when others =>

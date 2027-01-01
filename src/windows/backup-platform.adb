@@ -111,6 +111,19 @@ package body Backup.Platform is
             return Status = 0;
          end;
       end if;
+      --  A folder of the user's own: what is made in it takes the same access.
+      if Mode = 8#700# then
+         declare
+            Args : constant GNAT.OS_Lib.Argument_List :=
+              [new String'(Path),
+               new String'("/inheritance:r"),
+               new String'("/grant:r"),
+               new String'(User & ":(OI)(CI)(F)")];
+         begin
+            Status := GNAT.OS_Lib.Spawn ("icacls.exe", Args);
+            return Status = 0;
+         end;
+      end if;
 
       return False;
    exception

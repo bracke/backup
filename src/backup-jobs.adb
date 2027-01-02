@@ -7,6 +7,9 @@ with Interfaces;
 with Ada.Strings.Fixed;
 with Ada.Text_IO;
 
+with Hostkit.Fs;
+with Hostkit.Locks;
+
 with Backup.Catalog;
 with Backup.Deltas;
 with Backup.Jobs_Syntax;
@@ -2094,16 +2097,75 @@ package body Backup.Jobs is
       Append (Text, "}");
    end Append_Phase;
 
-   function Execute
-     (Job_File   : String;
-      Retention_Override : String := "";
+   --  Remove the temporary files that an interrupted run of Job left beside its
+   --  output. They can be as large as the backup, or hold unencrypted content.
+   --  Returns how many were removed.
+   function Remove_Leftovers (Job : Job_Configuration) return Natural is
+
+      Output : constant String := Normalize_Path (To_String (Job.Output_Path));
+      Folder : constant String := Directory_Of (Output);
+
+      function Is_Leftover (Name : String) return Boolean is
+         function Matches (Suffix : String) return Boolean is
+            Start : constant Natural := Ada.Strings.Fixed.Index (Name, Suffix);
+         begin
+            return Start > Name'First
+              and then
+                (Name (Name'First .. Start - 1) = Ada.Directories.Simple_Name (Output)
+                 or else Is_Managed_Backup_Name
+                   (Name (Name'First .. Start - 1), Output, Job.Output_Naming))
+              and then Start + Suffix'Length <= Name'Last
+              and then
+                (for all Ch of Name (Start + Suffix'Length .. Name'Last) => Ch in '0' .. '9');
+         end Matches;
+      begin
+         return Matches (".phase19-writing.zip.")
+           or else Matches (".phase19-plain.zip.")
+           or else Matches (".phase19-encrypted.tmp.")
+           or else Matches (".phase19-decrypted.zip.")
+           or else Matches (".delta-decrypted.zip.")
+           or else Matches (".catalog-decrypted.zip.")
+           or else Matches (".prepared-deflate.tmp.");
+      end Is_Leftover;
+
+      Search : Ada.Directories.Search_Type;
+      Item   : Ada.Directories.Directory_Entry_Type;
+      Names  : Managed_Backup_Vectors.Vector;
+      Count  : Natural := 0;
+   begin
+      if not Ada.Directories.Exists (Folder) then
+         return 0;
+      end if;
+      Ada.Directories.Start_Search
+        (Search, Folder, "", [Ada.Directories.Ordinary_File => True, others => False]);
+      while Ada.Directories.More_Entries (Search) loop
+         Ada.Directories.Get_Next_Entry (Search, Item);
+         if Is_Leftover (Ada.Directories.Simple_Name (Item)) then
+            Names.Append
+              (Managed_Backup'
+                 (Path   => To_Unbounded_String (Ada.Directories.Full_Name (Item)),
+                  others => <>));
+         end if;
+      end loop;
+      Ada.Directories.End_Search (Search);
+      for Name of Names loop
+         if Hostkit.Fs.Delete_File (To_String (Name.Path)) then
+            Count := Count + 1;
+         end if;
+      end loop;
+      return Count;
+   end Remove_Leftovers;
+
+   --  Run a loaded job. The caller holds the job's lock. Recovery is the
+   --  message about an interrupted earlier run, or empty.
+   function Run_Phases
+     (Job        : in out Job_Configuration;
+      Recovery   : String;
       Diagnostic : out Unbounded_String)
       return Job_Status
    is
-      Job : Job_Configuration;
       Config : Backup.CLI.Configuration;
       Verify_Config : Backup.CLI.Configuration;
-      Load_Status : Job_Status;
       Workflow_Status : Backup.Workflow.Execution_Status;
       Verify_Status : Backup.Workflow.Execution_Status;
       Retention_Status : Job_Status := Job_Ok;
@@ -2111,7 +2173,6 @@ package body Backup.Jobs is
       Deletions  : Managed_Backup_Vectors.Vector;
       Job_Report : Unbounded_String;
       Phase_First : Boolean := True;
-      Marker_Path : constant String := Job_File & ".running";
       Full_Reason : Unbounded_String;
 
       function Delta_Note return String is
@@ -2123,25 +2184,6 @@ package body Backup.Jobs is
 
    begin
       Diagnostic := Null_Unbounded_String;
-      Load_Status := Load (Job_File, Job, Diagnostic);
-      if Load_Status /= Job_Ok then
-         return Load_Status;
-      end if;
-
-      if Retention_Override'Length > 0 then
-         if not Parse_Retention_Policy
-           (Retention_Override, Job.Retention, Diagnostic)
-         then
-            return Job_Malformed;
-         end if;
-         Job.Retention_After := True;
-      end if;
-
-      if Ada.Directories.Exists (Marker_Path) then
-         Diagnostic := To_Unbounded_String
-           ("previous interrupted execution marker exists: " & Marker_Path);
-         return Job_Interrupted;
-      end if;
 
       --  Parent selection, the backup and retention may each need it.
       if Job.Incremental_Delta
@@ -2159,19 +2201,6 @@ package body Backup.Jobs is
             Job.Password := (Kind => Backup.Encryption.Password_Value, Value => Secret);
          end;
       end if;
-
-      declare
-         Marker : Ada.Text_IO.File_Type;
-      begin
-         Ada.Text_IO.Create (Marker, Ada.Text_IO.Out_File, Marker_Path, Form => "shared=no");
-         Ada.Text_IO.Put_Line (Marker, "running");
-         Ada.Text_IO.Close (Marker);
-      exception
-         when others =>
-            Diagnostic := To_Unbounded_String
-              ("could not create execution marker: " & Marker_Path);
-            return Job_Write_Failed;
-      end;
 
       To_CLI_Config (Job, Config);
       if Job.Incremental_Delta and then Length (Job.Incremental_From_Archive) = 0 then
@@ -2205,6 +2234,10 @@ package body Backup.Jobs is
       Append_JSON_String (Job_Report, "phases");
       Append (Job_Report, ": [" & Ada.Characters.Latin_1.LF);
 
+      if Recovery /= "" then
+         Append_Phase (Job_Report, Phase_First, "recovery", "ok", Recovery);
+      end if;
+
       if Workflow_Status /= Backup.Workflow.Execution_Ok then
          Append_Phase
            (Job_Report, Phase_First, "backup", "failed",
@@ -2212,9 +2245,6 @@ package body Backup.Jobs is
          Append (Job_Report, Ada.Characters.Latin_1.LF & "  ]" &
            Ada.Characters.Latin_1.LF & "}" & Ada.Characters.Latin_1.LF);
          Diagnostic := Job_Report;
-         if Ada.Directories.Exists (Marker_Path) then
-            Ada.Directories.Delete_File (Marker_Path);
-         end if;
          return Job_Backup_Failed;
       end if;
       if Config.Dry_Run then
@@ -2253,9 +2283,6 @@ package body Backup.Jobs is
             Append (Job_Report, Ada.Characters.Latin_1.LF & "  ]" &
               Ada.Characters.Latin_1.LF & "}" & Ada.Characters.Latin_1.LF);
             Diagnostic := Job_Report;
-            if Ada.Directories.Exists (Marker_Path) then
-               Ada.Directories.Delete_File (Marker_Path);
-            end if;
             return Job_Verification_Failed;
          end if;
          Append_Phase (Job_Report, Phase_First, "verify", "ok", "verified");
@@ -2289,9 +2316,6 @@ package body Backup.Jobs is
             Append (Job_Report, Ada.Characters.Latin_1.LF & "  ]" &
               Ada.Characters.Latin_1.LF & "}" & Ada.Characters.Latin_1.LF);
             Diagnostic := Job_Report;
-            if Ada.Directories.Exists (Marker_Path) then
-               Ada.Directories.Delete_File (Marker_Path);
-            end if;
             return Job_Retention_Failed;
          end if;
 
@@ -2348,9 +2372,6 @@ package body Backup.Jobs is
                        Ada.Characters.Latin_1.LF & "}" &
                        Ada.Characters.Latin_1.LF);
                      Diagnostic := Job_Report;
-                     if Ada.Directories.Exists (Marker_Path) then
-                        Ada.Directories.Delete_File (Marker_Path);
-                     end if;
                      return Job_Retention_Failed;
                end;
             end loop;
@@ -2363,9 +2384,98 @@ package body Backup.Jobs is
       Append (Job_Report, Ada.Characters.Latin_1.LF & "  ]" &
         Ada.Characters.Latin_1.LF & "}" & Ada.Characters.Latin_1.LF);
       Diagnostic := Job_Report;
+      return Job_Ok;
+   end Run_Phases;
+
+   function Execute
+     (Job_File   : String;
+      Retention_Override : String := "";
+      Diagnostic : out Unbounded_String)
+      return Job_Status
+   is
+      use type Hostkit.Locks.Lock_Outcome;
+
+      --  The lock file stays in place. Deleting it would let two runs lock
+      --  different files of the same name.
+      Lock_Path   : constant String := Job_File & ".lock";
+      Marker_Path : constant String := Job_File & ".running";
+
+      Job         : Job_Configuration;
+      Guard       : Hostkit.Locks.Lock;
+      Outcome     : Hostkit.Locks.Lock_Outcome;
+      Recovery    : Unbounded_String;
+      Status      : Job_Status;
+   begin
+      Diagnostic := Null_Unbounded_String;
+      Status := Load (Job_File, Job, Diagnostic);
+      if Status /= Job_Ok then
+         return Status;
+      end if;
+
+      if Retention_Override'Length > 0 then
+         if not Parse_Retention_Policy
+           (Retention_Override, Job.Retention, Diagnostic)
+         then
+            return Job_Malformed;
+         end if;
+         Job.Retention_After := True;
+      end if;
+
+      if Hostkit.Fs.Is_Link (Lock_Path) then
+         Diagnostic := To_Unbounded_String ("job lock must not be a link: " & Lock_Path);
+         return Job_Write_Failed;
+      end if;
+      Outcome := Hostkit.Locks.Acquire
+        (Lock_Path, Hostkit.Locks.Lock_Exclusive, False, Guard);
+      if Outcome = Hostkit.Locks.Lock_Busy then
+         Diagnostic := To_Unbounded_String ("job is already running: " & Job_File);
+         return Job_Already_Running;
+      elsif Outcome = Hostkit.Locks.Lock_Error then
+         Diagnostic := To_Unbounded_String ("could not lock the job: " & Lock_Path);
+         return Job_Write_Failed;
+      end if;
+
       if Ada.Directories.Exists (Marker_Path) then
+         if Outcome = Hostkit.Locks.Lock_Unsupported then
+            --  Nothing here can tell a crash from a job that still runs.
+            Diagnostic := To_Unbounded_String
+              ("previous run did not finish or is still running, and this file system "
+               & "has no locks to tell which. If no run is active, delete " & Marker_Path);
+            return Job_Interrupted;
+         elsif not Job.Dry_Run then
+            --  The lock is free, so the run that left the marker is gone.
+            Recovery := To_Unbounded_String
+              ("previous run did not finish; removed"
+               & Natural'Image (Remove_Leftovers (Job)) & " temporary files");
+         end if;
+      end if;
+
+      if not Job.Dry_Run then
+         declare
+            Marker : Ada.Text_IO.File_Type;
+         begin
+            Ada.Text_IO.Create (Marker, Ada.Text_IO.Out_File, Marker_Path, Form => "shared=no");
+            Ada.Text_IO.Put_Line (Marker, "running");
+            Ada.Text_IO.Close (Marker);
+         exception
+            when others =>
+               Hostkit.Locks.Release (Guard);
+               Diagnostic := To_Unbounded_String
+                 ("could not create execution marker: " & Marker_Path);
+               return Job_Write_Failed;
+         end;
+      end if;
+
+      Status := Run_Phases (Job, To_String (Recovery), Diagnostic);
+      if not Job.Dry_Run and then Ada.Directories.Exists (Marker_Path) then
          Ada.Directories.Delete_File (Marker_Path);
       end if;
-      return Job_Ok;
+      Hostkit.Locks.Release (Guard);
+      return Status;
+   exception
+      when others =>
+         --  The marker stays, so the next run cleans up after this one.
+         Hostkit.Locks.Release (Guard);
+         raise;
    end Execute;
 end Backup.Jobs;

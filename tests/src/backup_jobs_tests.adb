@@ -8,6 +8,9 @@ with Interfaces;
 
 with GNAT.OS_Lib;
 
+with Hostkit.Locks;
+with Hostkit.Metadata;
+
 with Project_Tools.Files;
 
 with Backup.CLI;
@@ -773,11 +776,86 @@ begin
              "delta job with one fixed output name is rejected");
    end;
 
-   Write_File (Job_Path & ".running", "running" & ASCII.LF);
-   Status := Backup.Jobs.Execute (Job_Path, Diagnostic => Diagnostic);
-   Check (Status = Backup.Jobs.Job_Interrupted,
-          "run-job refuses interrupted marker");
-   Ada.Directories.Delete_File (Job_Path & ".running");
+   --  A job that died leaves its marker and temporary files, but not its lock.
+   declare
+      use type Hostkit.Locks.Lock_Outcome;
+      Crash_Job : constant String := Root & "/crash.conf";
+      Marker    : constant String := Crash_Job & ".running";
+      Guard     : Hostkit.Locks.Lock;
+
+      procedure Write_Job (Extra : String) is
+      begin
+         Write_File
+           (Crash_Job,
+            "format=backup-job-v1" & ASCII.LF &
+            "source=" & Root & "/src" & ASCII.LF &
+            "output=" & Root & "/crash.zip" & ASCII.LF &
+            "output_naming=sequence" & ASCII.LF & Extra);
+      end Write_Job;
+   begin
+      Write_Job ("");
+      Write_File (Marker, "running" & ASCII.LF);
+      Write_File (Root & "/crash-000001.zip.phase19-writing.zip.0", "part");
+      Write_File (Root & "/crash-000001.zip.phase19-plain.zip.0", "secret");
+      Write_File (Root & "/crash-000001.zip.delta-decrypted.zip.12", "secret");
+      Write_File (Root & "/other.zip.phase19-plain.zip.0", "not ours");
+      Write_File (Root & "/crash-000001.zip.phase19-plain.zip.0.txt", "not ours");
+
+      Check (Hostkit.Locks.Acquire (Crash_Job & ".lock", Hostkit.Locks.Lock_Exclusive, False, Guard)
+             = Hostkit.Locks.Lock_Ok, "test takes the job lock");
+      Status := Backup.Jobs.Execute (Crash_Job, Diagnostic => Diagnostic);
+      Check (Status = Backup.Jobs.Job_Already_Running
+             and then Index (Diagnostic, "already running") /= 0
+             and then Ada.Directories.Exists (Marker)
+             and then Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-writing.zip.0"),
+             "a running job is not disturbed: " & To_String (Diagnostic));
+      Hostkit.Locks.Release (Guard);
+
+      Write_Job ("dry_run=true" & ASCII.LF);
+      Status := Backup.Jobs.Execute (Crash_Job, Diagnostic => Diagnostic);
+      Check (Status = Backup.Jobs.Job_Ok and then Ada.Directories.Exists (Marker)
+             and then Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-writing.zip.0"),
+             "a dry run leaves recovery to the next real run: " & To_String (Diagnostic));
+
+      Write_Job ("");
+      Status := Backup.Jobs.Execute (Crash_Job, Diagnostic => Diagnostic);
+      Check (Status = Backup.Jobs.Job_Ok
+             and then Index (Diagnostic, "previous run did not finish; removed 3 temporary files") /= 0,
+             "the run after a crash recovers: " & To_String (Diagnostic));
+      Check (Ada.Directories.Exists (Root & "/crash-000001.zip")
+             and then not Ada.Directories.Exists (Marker)
+             and then not Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-writing.zip.0")
+             and then not Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-plain.zip.0")
+             and then not Ada.Directories.Exists (Root & "/crash-000001.zip.delta-decrypted.zip.12"),
+             "recovery removes the marker and temporary files");
+      Check (Ada.Directories.Exists (Root & "/other.zip.phase19-plain.zip.0")
+             and then Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-plain.zip.0.txt"),
+             "recovery keeps files of other names");
+
+      Status := Backup.Jobs.Execute (Crash_Job, Diagnostic => Diagnostic);
+      Check (Status = Backup.Jobs.Job_Ok and then Index (Diagnostic, "recovery") = 0,
+             "a normal run reports no recovery");
+
+      --  Replacing an archive keeps it as private as it was.
+      if Hostkit.Metadata.Mode_Bits_Are_Native then
+         declare
+            Path      : constant String := Root & "/private.zip";
+            Available : Boolean;
+         begin
+            Write_File
+              (Crash_Job,
+               "format=backup-job-v1" & ASCII.LF & "source=" & Root & "/src" & ASCII.LF &
+               "output=" & Path & ASCII.LF);
+            Write_File (Path, "old");
+            Check (Hostkit.Metadata.Set_Permissions (Path, 8#600#), "test makes archive private");
+            Status := Backup.Jobs.Execute (Crash_Job, Diagnostic => Diagnostic);
+            Check (Status = Backup.Jobs.Job_Ok
+                   and then Hostkit.Metadata.File_Permission_Bits (Path, Available) = 8#600#
+                   and then not Ada.Directories.Exists (Path & ".phase19-writing.zip.0"),
+                   "replacement keeps permissions: " & To_String (Diagnostic));
+         end;
+      end if;
+   end;
 
    Project_Tools.Files.Delete_Tree (Root);
 

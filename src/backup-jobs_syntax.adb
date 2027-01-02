@@ -52,6 +52,8 @@ is
             return "scheduled retention cleanup failed";
          when Backup.Jobs.Job_Interrupted =>
             return "scheduled job was interrupted";
+         when Backup.Jobs.Job_Already_Running =>
+            return "scheduled job is already running";
       end case;
    end Status_Text;
 

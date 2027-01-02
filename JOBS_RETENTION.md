@@ -196,9 +196,34 @@ backup --run-job backup.conf
 
 This boundary keeps scheduling orchestration separate from archive correctness. Every job run still uses the existing scan, ignore, compression, deterministic metadata, ZIP64, symlink, verification, extraction compatibility, incremental planning, and encryption invariants.
 
-## Execution marker and interrupted runs
+## Overlapping and interrupted runs
 
-Before running a job, the executor creates `JOB_FILE.running`. If that marker already exists, the run fails with `Job_Interrupted` and reports the marker path. A successful run, backup failure, verification failure, or retention failure removes the marker before returning. This makes an interrupted previous execution visible instead of allowing a later scheduled run to silently overwrite state.
+Only one run of a job file is active at a time. Each run locks `JOB_FILE.lock`,
+and a second run stops with `job is already running`. The operating system
+releases the lock when the process ends, even after a crash or power failure.
+The lock file stays in place between runs. Do not delete it while a job runs.
+
+A run also creates `JOB_FILE.running` and removes it when it ends, whether it
+succeeded or failed. If the marker exists and the lock is free, the earlier run
+was interrupted. The next run then:
+
+- removes temporary files that the interrupted run left beside the output,
+  some of which can hold unencrypted content;
+- makes the backup as usual;
+- adds a `recovery` phase to its report.
+
+Archives get their final name only when complete, so an interrupted run leaves no
+partial archive under a managed name. Replacing an existing archive needs room for
+both until the new one is complete. An archive finished before the interruption
+stays, but it may not have been uploaded or verified.
+
+A dry run takes the lock but leaves recovery to the next real run.
+
+Some network file systems have no locks. There, a leftover marker still stops the
+job, because a crash cannot be told from an active run. Check that no run is
+active, then delete `JOB_FILE.running`.
+
+Locks cover one job file. Give each job its own `output` name.
 
 ## Job execution report
 

@@ -3,6 +3,10 @@ with Ada.Directories;
 with Ada.Streams.Stream_IO;
 with Interfaces;
 
+with Hostkit.Durability;
+with Hostkit.Fs;
+with Hostkit.Metadata;
+
 with Backup.Catalog;
 with Backup.Compression;
 with Backup.Deltas;
@@ -31,6 +35,8 @@ package body Backup.Workflow is
    use type Backup.Manifest.Build_Result;
    use type Backup.Verify.Verify_Status;
    use type Backup.Restore.Restore_Status;
+   use type Ada.Directories.File_Kind;
+   use type Hostkit.Durability.Outcome;
    use type Backup.Deltas.Read_Status;
    use type Backup.Incremental.Plan_Status;
    use type Backup.Encryption.Envelope_Status;
@@ -101,51 +107,50 @@ package body Backup.Workflow is
          null;
    end Delete_If_Exists;
 
+   --  Give a new temporary file the permissions of the archive it will replace,
+   --  before it holds any content.
+   procedure Copy_Permissions (Final_Path, Temp_Path : String) is
+      File      : Ada.Streams.Stream_IO.File_Type;
+      Available : Boolean;
+      Mode      : Natural;
+      Ignored   : Boolean;
+   begin
+      if Hostkit.Metadata.Mode_Bits_Are_Native and then Ada.Directories.Exists (Final_Path) then
+         Mode := Hostkit.Metadata.File_Permission_Bits (Final_Path, Available);
+         if Available then
+            Ada.Streams.Stream_IO.Create
+              (File, Ada.Streams.Stream_IO.Out_File, Temp_Path, Form => "shared=no");
+            Ada.Streams.Stream_IO.Close (File);
+            --  Some file systems have no permissions to copy.
+            Ignored := Hostkit.Metadata.Set_Permissions (Temp_Path, Mode);
+         end if;
+      end if;
+   exception
+      when Ada.Streams.Stream_IO.Name_Error | Ada.Streams.Stream_IO.Use_Error =>
+         null;  --  Writing the archive reports the failure.
+   end Copy_Permissions;
+
    function Move_Temp_To_Final
      (Temp_Path   : String;
       Final_Path  : String;
       Diagnostic  : out Unbounded_String)
       return Boolean
    is
-      Backup_Path : constant String :=
-        Unique_Temp_Path (Final_Path, ".phase19-replace-old");
-      Old_Moved   : Boolean := False;
+      Ignored : Hostkit.Durability.Outcome;
    begin
-      if Ada.Directories.Exists (Final_Path) then
-         Ada.Directories.Rename (Final_Path, Backup_Path);
-         Old_Moved := True;
+      --  Content first, then the name: after a power failure the final name
+      --  must not stand for an incomplete archive.
+      if Hostkit.Durability.Sync_File (Temp_Path) /= Hostkit.Durability.Failed
+        and then Hostkit.Fs.Replace_File (Temp_Path, Final_Path)
+      then
+         Ignored := Hostkit.Durability.Sync_Directory
+           (Ada.Directories.Containing_Directory (Ada.Directories.Full_Name (Final_Path)));
+         return True;
       end if;
-
-      begin
-         Ada.Directories.Rename (Temp_Path, Final_Path);
-      exception
-         when others =>
-            if Old_Moved then
-               begin
-                  Ada.Directories.Rename (Backup_Path, Final_Path);
-               exception
-                  when others =>
-                     null;
-               end;
-            end if;
-
-            Diagnostic := To_Unbounded_String
-              ("could not replace output archive with encrypted archive: " &
-               Final_Path);
-            return False;
-      end;
-
-      if Old_Moved then
-         Delete_If_Exists (Backup_Path);
-      end if;
-
-      return True;
-   exception
-      when others =>
-         Diagnostic := To_Unbounded_String
-           ("could not replace output archive with encrypted archive: " &
-            Final_Path);
-         return False;
+      Delete_If_Exists (Temp_Path);
+      Diagnostic := To_Unbounded_String
+        ("could not move the finished archive to " & Final_Path);
+      return False;
    end Move_Temp_To_Final;
 
    function Prepare_Archive_For_Read
@@ -1285,13 +1290,36 @@ package body Backup.Workflow is
             end if;
          end;
       else
-         Zip_Status := Backup.Zip.Create_Archive
-           (To_String (Config.Output_Path), Zip_Entries);
-         if Zip_Status /= Backup.Zip.Write_Ok then
-            Release_Prepared_Payloads;
-            Diagnostic := To_Unbounded_String (Zip_Result_Text (Zip_Status));
-            return Execution_Zip_Failed;
-         end if;
+         declare
+            Final : constant String := To_String (Config.Output_Path);
+
+            --  An interrupted run must not leave part of an archive under the
+            --  final name. Links and devices are written in place.
+            Direct : constant Boolean :=
+              Hostkit.Fs.Is_Link (Final)
+              or else
+                (Ada.Directories.Exists (Final)
+                 and then Ada.Directories.Kind (Final) /= Ada.Directories.Ordinary_File);
+            Target : constant String :=
+              (if Direct then Final else Unique_Temp_Path (Final, ".phase19-writing.zip"));
+         begin
+            if not Direct then
+               Copy_Permissions (Final, Target);
+            end if;
+            Zip_Status := Backup.Zip.Create_Archive (Target, Zip_Entries);
+            if Zip_Status /= Backup.Zip.Write_Ok then
+               Release_Prepared_Payloads;
+               if not Direct then
+                  Delete_If_Exists (Target);
+               end if;
+               Diagnostic := To_Unbounded_String (Zip_Result_Text (Zip_Status));
+               return Execution_Zip_Failed;
+            end if;
+            if not Direct and then not Move_Temp_To_Final (Target, Final, Diagnostic) then
+               Release_Prepared_Payloads;
+               return Execution_Zip_Failed;
+            end if;
+         end;
       end if;
 
       if Config.Upload_Remote or else Config.Sync_Remote then

@@ -27,7 +27,8 @@ package Backup.Jobs is
       Job_Backup_Failed,
       Job_Verification_Failed,
       Job_Retention_Failed,
-      Job_Interrupted);
+      Job_Interrupted,
+      Job_Already_Running);
 
    --  Supported retention policy families.
    type Retention_Kind is

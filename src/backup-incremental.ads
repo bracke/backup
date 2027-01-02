@@ -48,7 +48,9 @@ package Backup.Incremental is
       Element_Type => Plan_Item);
 
    type Incremental_Strategy is
-     (Synthetic_Full_Archive);
+     (Synthetic_Full_Archive,
+      --  Only changes are stored. See Backup.Deltas.
+      Delta_Archive);
 
    type Plan is record
       Strategy       : Incremental_Strategy := Synthetic_Full_Archive;
@@ -86,6 +88,10 @@ package Backup.Incremental is
       Result                 : out Plan;
       Diagnostic             : out Ada.Strings.Unbounded.Unbounded_String)
       return Plan_Status;
+
+   procedure Append_Item
+     (Result : in out Plan;
+      Item   : Plan_Item);
 
    procedure Append_Skipped_From_Report
      (Result : in out Plan;

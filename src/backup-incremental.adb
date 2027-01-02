@@ -1632,6 +1632,25 @@ package body Backup.Incremental is
       return '"' & Json_Escape (Text) & '"';
    end Q;
 
+   procedure Append_Item
+     (Result : in out Plan;
+      Item   : Plan_Item)
+   is
+   begin
+      Result.Items.Append (Item);
+      Count_Decision (Result, Item.Decision);
+   end Append_Item;
+
+   function Strategy_Name (Strategy : Incremental_Strategy) return String is
+     (case Strategy is
+         when Synthetic_Full_Archive => "synthetic-full-archive",
+         when Delta_Archive          => "delta-archive");
+
+   function Payload_Reuse (Strategy : Incremental_Strategy) return String is
+     (case Strategy is
+         when Synthetic_Full_Archive => "semantic-plan",
+         when Delta_Archive          => "parent-archive");
+
    procedure Build_Dry_Run_Report
      (Result : Plan;
       Text   : out Unbounded_String)
@@ -1639,8 +1658,8 @@ package body Backup.Incremental is
    begin
       Text := To_Unbounded_String
         ("incremental plan" & ASCII.LF &
-         "strategy: synthetic-full-archive" & ASCII.LF &
-         "payload-reuse: semantic-plan" & ASCII.LF &
+         "strategy: " & Strategy_Name (Result.Strategy) & ASCII.LF &
+         "payload-reuse: " & Payload_Reuse (Result.Strategy) & ASCII.LF &
          "trust-model: prior metadata is trusted only after archive " &
          "verification or manifest validation" & ASCII.LF &
          "decisions:" & ASCII.LF);
@@ -1686,9 +1705,9 @@ package body Backup.Incremental is
       Append (Text, "  " & Q ("format") & ": " &
         Q ("backup-incremental-plan-v1") & "," & ASCII.LF);
       Append (Text, "  " & Q ("strategy") & ": " &
-        Q ("synthetic-full-archive") & "," & ASCII.LF);
+        Q (Strategy_Name (Result.Strategy)) & "," & ASCII.LF);
       Append (Text, "  " & Q ("payload_reuse") & ": " &
-        Q ("semantic-plan") & "," & ASCII.LF);
+        Q (Payload_Reuse (Result.Strategy)) & "," & ASCII.LF);
       Append (Text, "  " & Q ("trust_model") & ": " &
         Q ("prior metadata is trusted only after archive verification " &
            "or manifest validation") & "," & ASCII.LF);

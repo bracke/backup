@@ -8,16 +8,25 @@ with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with Interfaces;
 
+with GNAT.OS_Lib;
+
+with Backup.CLI;
+with Backup.Deltas;
+with Backup.Encryption;
 with Backup.Incremental;
 with Backup.Manifest;
 with Backup.Paths;
 with Backup.Scanner;
+with Backup.Workflow;
 with Backup.Zip;
 
 procedure Backup_Incremental_Tests is
    use Ada.Strings.Unbounded;
    use Interfaces;
    use type Ada.Streams.Stream_Element_Offset;
+   use type Backup.Deltas.Read_Status;
+   use type Backup.Workflow.Execution_Status;
+   use type Ada.Directories.File_Size;
    use type Backup.Incremental.Plan_Status;
    use type Backup.Incremental.Decision_Kind;
    use type Backup.Zip.Write_Result;
@@ -1038,6 +1047,158 @@ procedure Backup_Incremental_Tests is
          "no duplicate skipped path added");
    end Test_Prior_Path_Now_Skipped_Supersedes_Removed;
 
+   procedure Test_Delta_Chain is
+      Dir      : constant String := Root & "/delta";
+      Source   : constant String := Dir & "/src";
+      Full     : constant String := Dir & "/full.zip";
+      First    : constant String := Dir & "/first.zip";
+      Second   : constant String := Dir & "/second.zip";
+      Secret   : constant String := Dir & "/password.txt";
+      Big      : constant String (1 .. 50_000) := [others => 'B'];
+      Message  : Unbounded_String;
+
+      type Arguments is array (Positive range <>) of Unbounded_String;
+
+      function "+" (Text : String) return Unbounded_String renames To_Unbounded_String;
+
+      function Run (Items : Arguments) return Boolean is
+         List   : Backup.CLI.String_Vectors.Vector;
+         Config : Backup.CLI.Configuration;
+      begin
+         for Item of Items loop
+            List.Append (To_String (Item));
+         end loop;
+         return Backup.CLI.Parse (List, Config, Message)
+           and then Backup.Workflow.Execute (Config, Message) = Backup.Workflow.Execution_Ok;
+      end Run;
+
+      function Read_Text (Path : String) return String is
+         File : Ada.Streams.Stream_IO.File_Type;
+      begin
+         if not Ada.Directories.Exists (Path) then
+            return "<missing>";
+         end if;
+         Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path);
+         return Result : String (1 .. Natural (Ada.Directories.Size (Path))) do
+            String'Read (Ada.Streams.Stream_IO.Stream (File), Result);
+            Ada.Streams.Stream_IO.Close (File);
+         end return;
+      end Read_Text;
+
+      procedure Check_Restored (Output : String) is
+      begin
+         Check (Read_Text (Output & "/src/big.txt") = Big, "delta restore takes unchanged file from full archive");
+         Check (Read_Text (Output & "/src/a.txt") = "a2", "delta restore takes file from first delta");
+         Check (Read_Text (Output & "/src/new.txt") = "new2", "delta restore takes newest version");
+         Check (not Ada.Directories.Exists (Output & "/src/gone.txt"), "delta restore omits removed file");
+         Check (not Ada.Directories.Exists (Output & "/.backup"), "delta restore omits the index");
+      end Check_Restored;
+   begin
+      Ada.Directories.Create_Path (Source);
+      Write_Text (Secret, "correct horse");
+      Write_Text (Source & "/big.txt", Big);
+      Write_Text (Source & "/a.txt", "a1");
+      Write_Text (Source & "/gone.txt", "gone");
+      Check (Run ([+"--compression=store", +Full, +Source]), "full archive for delta: " & To_String (Message));
+
+      Write_Text (Source & "/a.txt", "a2");
+      Write_Text (Source & "/new.txt", "new1");
+      Ada.Directories.Delete_File (Source & "/gone.txt");
+      Check
+        (Run ([+"--compression=store", +"--manifest", +"--list-json", +"--incremental-from", +Full,
+               +"--incremental-delta", +First, +Source]),
+         "first delta: " & To_String (Message));
+      Check (Contains (Message, """strategy"": ""delta-archive"""), "delta report names its strategy");
+      Check
+        (Contains (Message, """added"": 1, ""modified"": 1, ""removed"": 1, ""reused"": 1"),
+         "delta report counts changes: " & To_String (Message));
+      Check (Ada.Directories.Size (First) < 10_000, "delta omits unchanged content");
+
+      --  A new time with the same content must reach the restored file.
+      Write_Text (Source & "/new.txt", "new2");
+      GNAT.OS_Lib.Set_File_Last_Modify_Time_Stamp
+        (Source & "/a.txt", GNAT.OS_Lib.GM_Time_Of (2020, 2, 2, 2, 2, 2));
+      Check
+        (Run ([+"--compression=store", +"--incremental-from", +First, +"--incremental-delta", +Second, +Source]),
+         "delta of a delta: " & To_String (Message));
+      declare
+         Index : Backup.Deltas.Delta_Index;
+      begin
+         Check
+           (Backup.Deltas.Read_Index (Second, (others => <>), Index, Message) = Backup.Deltas.Read_Delta
+            and then Index.Depth = 3
+            and then Index.Parent_Name = "first.zip"
+            and then Index.Stored.Contains ("src/a.txt")
+            and then Index.Inherited.Contains ("src/big.txt"),
+            "delta index records parent, depth and changed time");
+      end;
+
+      Check (Run ([+"--verify", +Second]), "delta chain verifies: " & To_String (Message));
+      Check
+        (Run ([+"--extract", +Second, +"--output-dir", +(Dir & "/out")]),
+         "delta chain restores: " & To_String (Message));
+      Check_Restored (Dir & "/out");
+      Check
+        (Run ([+"--extract", +Second, +"--output-dir", +(Dir & "/only"), +"--only", +"src/big.txt"])
+         and then Read_Text (Dir & "/only/src/big.txt") = Big
+         and then not Ada.Directories.Exists (Dir & "/only/src/a.txt"),
+         "restore filter applies across the chain");
+
+      Check
+        (not Run ([+"--incremental-from", +First, +(Dir & "/plain.zip"), +Source])
+         and then Contains (Message, "is a delta"),
+         "ordinary incremental plan against a delta is refused");
+      Check
+        (not Run ([+"--incremental-delta", +(Dir & "/plain.zip"), +Source])
+         and then Contains (Message, "requires --incremental-from"),
+         "delta without an archive is refused");
+      Ada.Directories.Create_Path (Dir & "/other");
+      Check
+        (not Run ([+"--incremental-from", +Full, +"--incremental-delta", +(Dir & "/other/x.zip"), +Source])
+         and then Contains (Message, "same directory"),
+         "delta away from its parent is refused");
+
+      --  Damage in any parent stops verify and restore before files are written.
+      Ada.Directories.Rename (Full, Dir & "/saved.zip");
+      Check
+        (not Run ([+"--verify", +Second]) and then Contains (Message, "parent archive is missing"),
+         "verify reports a missing parent: " & To_String (Message));
+      Check
+        (not Run ([+"--extract", +Second, +"--output-dir", +(Dir & "/broken")])
+         and then not Ada.Directories.Exists (Dir & "/broken"),
+         "restore with a missing parent writes nothing");
+      Check (Run ([+"--compression=deflate", +Full, +Source]), "replacement full archive");
+      Check
+        (not Run ([+"--verify", +Second]) and then Contains (Message, "parent archive has changed"),
+         "verify reports a replaced parent: " & To_String (Message));
+      Ada.Directories.Delete_File (Full);
+      Ada.Directories.Rename (Dir & "/saved.zip", Full);
+
+      declare
+         Locked : constant String := Dir & "/locked.zip";
+         Second_Locked : constant String := Dir & "/locked2.zip";
+      begin
+         Write_Text (Source & "/a.txt", "a1");
+         Check
+           (Run ([+"--encrypt", +"--password-file", +Secret, +Locked, +Source]),
+            "encrypted full archive: " & To_String (Message));
+         Write_Text (Source & "/a.txt", "a2");
+         Check
+           (Run ([+"--encrypt", +"--password-file", +Secret, +"--incremental-from", +Locked,
+                  +"--incremental-delta", +Second_Locked, +Source]),
+            "encrypted delta: " & To_String (Message));
+         Check
+           (not Backup.Encryption.Is_Delta_Envelope (Locked)
+            and then Backup.Encryption.Is_Delta_Envelope (Second_Locked),
+            "only the encrypted delta is marked");
+         Check
+           (Run ([+"--extract", +Second_Locked, +"--password-file", +Secret,
+                  +"--output-dir", +(Dir & "/unlocked")]),
+            "encrypted chain restores: " & To_String (Message));
+         Check_Restored (Dir & "/unlocked");
+      end;
+   end Test_Delta_Chain;
+
 begin
    Ensure_Clean_Root;
    Test_Archive_Planning;
@@ -1045,6 +1206,7 @@ begin
    Test_Rejection_Paths;
    Test_Skipped_Report_Planning;
    Test_Prior_Path_Now_Skipped_Supersedes_Removed;
+   Test_Delta_Chain;
 
    if Failures = 0 then
       Ada.Text_IO.Put_Line ("backup incremental tests passed");

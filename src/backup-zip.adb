@@ -1148,6 +1148,32 @@ package body Backup.Zip is
          return Write_Output_Error;
    end Create_Archive;
 
+   function Read_File_Metadata
+     (Path : Backup.Paths.File_System_Path) return File_Metadata
+   is
+      Name   : constant String := Backup.Paths.To_String (Path);
+      Result : File_Metadata;
+   begin
+      Dos_Time_And_Date (Path, Source_File, Result.Dos_Time, Result.Dos_Date);
+      Result.External_Attrs := External_Attributes (Path, Source_File);
+      Backup.Platform.Owner_Ids
+        (Name, Result.Has_Owner, Result.Owner_UID, Result.Owner_GID);
+      if not Result.Has_Owner then
+         Result.Owner_UID := 0;
+         Result.Owner_GID := 0;
+      end if;
+      Result.Xattr_Blob := Backup.Platform.Xattr_Blob (Name);
+
+      --  Metadata_Extra_Length leaves out the whole field when it is too long.
+      if 16 + Length (Result.Xattr_Blob) > Natural (Unsigned_16'Last - 4) then
+         Result.Has_Owner := False;
+         Result.Owner_UID := 0;
+         Result.Owner_GID := 0;
+         Result.Xattr_Blob := Null_Unbounded_String;
+      end if;
+      return Result;
+   end Read_File_Metadata;
+
    function Create_Archive
      (Output_Path : String)
       return Write_Result

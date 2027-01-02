@@ -1416,6 +1416,15 @@ package body Backup.CLI is
            Config.Catalog_List_Contents,
            Config.Catalog_Verify);
    begin
+      --  Every other mode rejects --incremental-from, so this covers them all.
+      if Config.Incremental_Delta
+        and then Length (Config.Incremental_From_Archive) = 0
+      then
+         Diagnostic := To_Unbounded_String
+           ("--incremental-delta requires --incremental-from ARCHIVE");
+         return False;
+      end if;
+
       if Catalog_Command then
          if Length (Config.Catalog_File) = 0 then
             Diagnostic := To_Unbounded_String
@@ -2167,6 +2176,7 @@ package body Backup.CLI is
                  Restore_Conflict => Conflict_Reject,
                  Incremental_From_Archive  => Null_Unbounded_String,
                  Incremental_From_Manifest => Null_Unbounded_String,
+                 Incremental_Delta => False,
                  Compression    => Compression_Auto,
                  Compression_Set => False,
                  Symlinks       => Symlinks_Skip,
@@ -2567,6 +2577,8 @@ package body Backup.CLI is
                Config.Incremental_From_Archive := To_Unbounded_String
                  (Normalize_Path
                     (Arg (Arg'First + 19 .. Arg'Last)));
+            elsif Arg = "--incremental-delta" then
+               Config.Incremental_Delta := True;
             elsif Arg = "--incremental-from-manifest" then
                if not Consume_Value
                  (Arguments, Index, "--incremental-from-manifest",

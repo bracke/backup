@@ -77,6 +77,9 @@ package Backup.Jobs is
       Max_Total_Size : Backup.CLI.Size_Limit;
       Incremental_From_Archive : Ada.Strings.Unbounded.Unbounded_String;
       Incremental_From_Manifest : Ada.Strings.Unbounded.Unbounded_String;
+      Incremental_Delta : Boolean := False;
+      --  Archives per chain before a new full one. Zero selects the default.
+      Full_Every : Natural := 0;
       Encrypt  : Boolean := False;
       Password : Backup.Encryption.Password_Source;
       Cipher   : Backup.Encryption.Cipher_Kind :=

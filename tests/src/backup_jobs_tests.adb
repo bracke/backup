@@ -6,6 +6,8 @@ with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with Interfaces;
 
+with GNAT.OS_Lib;
+
 with Project_Tools.Files;
 
 with Backup.CLI;
@@ -689,6 +691,86 @@ begin
       Check (Ada.Directories.Exists (Sequence_Sibling),
              "exact job retention does not prune sequence sibling");
       Ada.Directories.Delete_File (Sequence_Sibling);
+   end;
+
+   --  Delta jobs: chain length, retention of needed parents, and recovery.
+   declare
+      Delta_Job  : constant String := Root & "/delta.conf";
+      Remote_Dir : constant String := Root & "/remote";
+      Base       : constant String :=
+        "format=backup-job-v1" & ASCII.LF &
+        "source=" & Root & "/src" & ASCII.LF &
+        "output_naming=sequence" & ASCII.LF &
+        "compression=store" & ASCII.LF &
+        "incremental_delta=true" & ASCII.LF;
+      Year : GNAT.OS_Lib.Year_Type := 2001;
+
+      function Archive (Stem : String; Number : Character) return String is
+        (Root & "/" & Stem & "-00000" & Number & ".zip");
+
+      --  Runs are too quick for file times to order the archives.
+      procedure Set_Age (Path : String) is
+      begin
+         GNAT.OS_Lib.Set_File_Last_Modify_Time_Stamp
+           (Path, GNAT.OS_Lib.GM_Time_Of (Year, 1, 1, 0, 0, 0));
+         Year := Year + 1;
+      end Set_Age;
+
+      procedure Run_Job (Note, Name : String) is
+      begin
+         Write_File (Root & "/src/file.txt", Name & ASCII.LF);
+         Status := Backup.Jobs.Execute (Delta_Job, Diagnostic => Diagnostic);
+         Check
+           (Status = Backup.Jobs.Job_Ok and then Index (Diagnostic, Note) /= 0,
+            Name & ": " & To_String (Diagnostic));
+      end Run_Job;
+   begin
+      Write_File
+        (Delta_Job,
+         Base & "output=" & Root & "/chain.zip" & ASCII.LF & "full_every=3" & ASCII.LF &
+         "verify_after=true" & ASCII.LF &
+         "retention_after=true" & ASCII.LF & "retention=count:1" & ASCII.LF);
+      Run_Job ("(full: no earlier archive)", "first delta job run is full");
+      Set_Age (Archive ("chain", '1'));
+      Run_Job ("(delta of chain-000001.zip)", "second run is a delta");
+      Set_Age (Archive ("chain", '2'));
+      Run_Job ("(delta of chain-000002.zip)", "third run extends the chain");
+      Set_Age (Archive ("chain", '3'));
+      Check (Ada.Directories.Exists (Archive ("chain", '1'))
+             and then Ada.Directories.Exists (Archive ("chain", '2')),
+             "retention keeps the parents of a kept delta");
+      Run_Job ("(full: full_every reached)", "full_every starts a new chain");
+      Check (Ada.Directories.Exists (Archive ("chain", '4'))
+             and then not Ada.Directories.Exists (Archive ("chain", '1'))
+             and then not Ada.Directories.Exists (Archive ("chain", '2'))
+             and then not Ada.Directories.Exists (Archive ("chain", '3')),
+             "retention removes a chain that nothing needs");
+
+      Write_File (Archive ("chain", '4'), "damaged");
+      Set_Age (Archive ("chain", '4'));
+      Run_Job ("(full: ", "a damaged parent leads to a full archive");
+
+      Ada.Directories.Create_Path (Remote_Dir);
+      Write_File
+        (Delta_Job,
+         Base & "output=" & Root & "/up.zip" & ASCII.LF &
+         "remote=file://" & Remote_Dir & "/" & ASCII.LF & "upload_after=true" & ASCII.LF);
+      Run_Job ("(full: no earlier archive)", "first uploaded run is full");
+      Set_Age (Archive ("up", '1'));
+      Run_Job ("(delta of up-000001.zip)", "uploaded parent is reused");
+      Set_Age (Archive ("up", '2'));
+      Ada.Directories.Delete_File (Remote_Dir & "/up-000001.zip");
+      Run_Job ("(full: not on the remote", "a parent missing from the remote is not reused");
+
+      Write_File (Delta_Job, Base & "output=" & Root & "/bad.zip" & ASCII.LF & "full_every=0" & ASCII.LF);
+      Check (Backup.Jobs.Load (Delta_Job, Job, Diagnostic) = Backup.Jobs.Job_Malformed,
+             "full_every=0 is rejected");
+      Write_File
+        (Delta_Job,
+         "format=backup-job-v1" & ASCII.LF & "source=" & Root & "/src" & ASCII.LF &
+         "output=" & Root & "/bad.zip" & ASCII.LF & "incremental_delta=true" & ASCII.LF);
+      Check (Backup.Jobs.Load (Delta_Job, Job, Diagnostic) = Backup.Jobs.Job_Malformed,
+             "delta job with one fixed output name is rejected");
    end;
 
    Write_File (Job_Path & ".running", "running" & ASCII.LF);

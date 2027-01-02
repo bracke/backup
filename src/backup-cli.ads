@@ -73,6 +73,7 @@ package Backup.CLI is
       Restore_Conflict : Restore_Conflict_Mode := Conflict_Reject;
       Incremental_From_Archive  : Ada.Strings.Unbounded.Unbounded_String;
       Incremental_From_Manifest : Ada.Strings.Unbounded.Unbounded_String;
+      Incremental_Delta : Boolean := False;
       Compression    : Compression_Mode := Compression_Auto;
       Compression_Set : Boolean := False;
       Symlinks       : Symlink_Mode := Symlinks_Skip;

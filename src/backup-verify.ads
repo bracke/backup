@@ -17,7 +17,8 @@ package Backup.Verify is
       Verify_Unsupported_Method,
       Verify_Unsupported_Feature,
       Verify_Deflate_Invalid,
-      Verify_Manifest_Mismatch);
+      Verify_Manifest_Mismatch,
+      Verify_Delta_Chain_Broken);
 
    type Entry_Kind is
      (Entry_File,

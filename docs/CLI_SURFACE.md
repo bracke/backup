@@ -131,6 +131,7 @@ See [Proton Drive operations](PROTON_OPERATIONS.md) for worked examples, option 
 | `--retention-policy` | `enum` | `count: daily: weekly: monthly: tiered:` | Retention policy |
 | `--incremental-from` | `file` |  | Incremental base archive |
 | `--incremental-from-manifest` | `file` |  | Incremental base manifest |
+| `--incremental-delta` | `none` |  | Store only changes since the base archive |
 | `--json-errors` | `none` |  | Emit JSON errors |
 | `--pcloud-oauth-url` | `text` |  | Print pCloud OAuth authorization URL |
 | `--pcloud-oauth-token` | `text` |  | Exchange pCloud OAuth code for token JSON and config hints |

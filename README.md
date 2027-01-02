@@ -67,6 +67,45 @@ for leading `#`/`!`, spaces, `?`, `[`, and `]`. Backslashes that do not form
 one of those escapes are treated as host path separators, so `obj\*.o`
 continues to normalize to `obj/*.o`.
 
+## Incremental Backups
+
+`--incremental-from ARCHIVE` compares the inputs with an earlier archive. By
+default the result is still a full archive and the comparison only appears in
+`--dry-run` and `--list-json` reports. Add `--incremental-delta` to store only
+what changed:
+
+```sh
+backup monday.zip INPUT
+backup --incremental-from monday.zip --incremental-delta tuesday.zip INPUT
+backup --incremental-from tuesday.zip --incremental-delta wednesday.zip INPUT
+backup --verify wednesday.zip
+backup --extract wednesday.zip --output-dir OUT
+```
+
+Extracting `wednesday.zip` restores the complete backup, without files removed
+since Monday. It reads `tuesday.zip` and `monday.zip` as needed. Restore filters
+and conflict options work as for a full archive.
+
+- Keep a delta and all its parents in one directory with their original names.
+  The delta records each parent's name, size and SHA-256. Verify and extract stop
+  if one is missing or changed, and extract does so before writing any file.
+- Every delta depends on its whole chain, so losing one archive loses the
+  backups after it. Start a new full archive regularly.
+- A file is stored again when its content, modification time, executable bit,
+  owner or extended attributes change. Renamed files are stored again.
+- For encrypted backups use the same password for the whole chain. The envelope
+  header shows that an archive is a delta but not what it depends on.
+- `--upload` and `--sync` send only the new archive. Its parents must already be
+  on the remote. To restore, download the whole chain into one directory. Delta
+  jobs check the remote before choosing a parent.
+- `--list` shows only the entries stored in the delta itself, including its
+  index at `.backup/delta-index`. Other ZIP tools see the same partial contents.
+- `--incremental-delta` requires `--incremental-from`. It does not work with
+  `--incremental-from-manifest`.
+
+[Backup jobs](JOBS_RETENTION.md#delta-backups) can pick the parent, start new
+chains and prune old ones automatically.
+
 ## Restore and Listing
 
 Use `--list ARCHIVE.zip` to inspect archive contents directly. Add `--list-json` for machine-readable output. Add `--json-errors` when scripts need failures emitted as a single `backup-error-v1` JSON object with `status` and `message` fields.

@@ -145,6 +145,7 @@ begin
    Option ("--retention-policy", Choice, "Retention policy", "count: daily: weekly: monthly: tiered:");
    Option ("--incremental-from", File_Name);
    Option ("--incremental-from-manifest", File_Name);
+   Option ("--incremental-delta");
    Option ("--json-errors");
    Option ("--pcloud-oauth-url");
    Option ("--pcloud-oauth-token");

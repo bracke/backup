@@ -77,6 +77,7 @@ package body Backup.Verify is
          when Verify_Unsupported_Feature => return "unsupported ZIP feature";
          when Verify_Deflate_Invalid => return "deflate payload validation failed";
          when Verify_Manifest_Mismatch => return "manifest metadata mismatch";
+         when Verify_Delta_Chain_Broken => return "delta parent chain is missing or damaged";
       end case;
    end Status_Text;
 
@@ -1988,7 +1989,9 @@ package body Backup.Verify is
             end if;
 
             for Item of Report.Entries loop
-               if Item.Kind /= Entry_Manifest then
+               if Item.Kind /= Entry_Manifest
+                 and then To_String (Item.Archive_Path) /= Backup.Manifest.Delta_Index_Path
+               then
                   Expected_Count := Expected_Count + 1;
                   declare
                      Name : constant String := To_String (Item.Archive_Path);

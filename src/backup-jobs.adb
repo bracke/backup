@@ -8,6 +8,7 @@ with Ada.Strings.Fixed;
 with Ada.Text_IO;
 
 with Backup.Catalog;
+with Backup.Deltas;
 with Backup.Jobs_Syntax;
 with Backup.Jobs_Retention_Syntax;
 with Backup.Workflow;
@@ -17,6 +18,7 @@ package body Backup.Jobs is
    use Ada.Strings.Unbounded;
    use type Ada.Calendar.Time;
    use type Ada.Containers.Count_Type;
+   use type Backup.Deltas.Read_Status;
    use type Backup.Workflow.Execution_Status;
    use type Backup.Encryption.Password_Source_Kind;
    use type Backup.Remote.Remote_Status;
@@ -436,6 +438,8 @@ package body Backup.Jobs is
          Max_Total_Size => (Is_Set => False, Value => 0),
          Incremental_From_Archive => Null_Unbounded_String,
          Incremental_From_Manifest => Null_Unbounded_String,
+         Incremental_Delta => False,
+         Full_Every => 0,
          Encrypt  => False,
          Password => (Kind => Backup.Encryption.Password_None,
                       Value => Null_Unbounded_String),
@@ -594,6 +598,20 @@ package body Backup.Jobs is
          Job.Incremental_From_Archive := To_Unbounded_String (Value);
       elsif Key = "incremental_from_manifest" then
          Job.Incremental_From_Manifest := To_Unbounded_String (Value);
+      elsif Key = "incremental_delta" then
+         if not Parse_Boolean (Value, Flag, Diagnostic, Key) then
+            return False;
+         end if;
+         Job.Incremental_Delta := Flag;
+      elsif Key = "full_every" then
+         Count := Backup.Jobs_Syntax.Parse_Natural_Text (Value);
+         if not Count.Valid or else Count.Value = 0 then
+            Diagnostic := To_Unbounded_String
+              ("line" & Positive'Image (Line) &
+               ": full_every must be a positive number");
+            return False;
+         end if;
+         Job.Full_Every := Count.Value;
       elsif Key = "encrypt" then
          if not Parse_Boolean (Value, Flag, Diagnostic, Key) then
             return False;
@@ -986,6 +1004,7 @@ package body Backup.Jobs is
       if Job.Password.Kind /= Backup.Encryption.Password_None
         and then not Job.Encrypt
         and then Length (Job.Incremental_From_Archive) = 0
+        and then not Job.Incremental_Delta
       then
          Diagnostic := To_Unbounded_String
            ("password source requires encrypt=true or incremental_from");
@@ -998,6 +1017,32 @@ package body Backup.Jobs is
          Diagnostic := To_Unbounded_String
            ("choose only one of incremental_from or " &
             "incremental_from_manifest");
+         return Job_Malformed;
+      end if;
+
+      if Job.Incremental_Delta
+        and then Length (Job.Incremental_From_Manifest) > 0
+      then
+         Diagnostic := To_Unbounded_String
+           ("incremental_delta=true needs an archive, not incremental_from_manifest");
+         return Job_Malformed;
+      end if;
+
+      if Job.Incremental_Delta
+        and then Length (Job.Incremental_From_Archive) = 0
+        and then Job.Output_Naming /= Archive_Name_Sequence
+      then
+         Diagnostic := To_Unbounded_String
+           ("incremental_delta=true requires output_naming=sequence or incremental_from");
+         return Job_Malformed;
+      end if;
+
+      if Job.Full_Every > 0
+        and then (not Job.Incremental_Delta
+                  or else Length (Job.Incremental_From_Archive) > 0)
+      then
+         Diagnostic := To_Unbounded_String
+           ("full_every requires incremental_delta=true without incremental_from");
          return Job_Malformed;
       end if;
 
@@ -1264,6 +1309,7 @@ package body Backup.Jobs is
          Ada.Text_IO.Put_Line (File, "max_file_size=");
          Ada.Text_IO.Put_Line (File, "max_total_size=");
          Ada.Text_IO.Put_Line (File, "incremental_from=");
+         Ada.Text_IO.Put_Line (File, "incremental_delta=false");
          Ada.Text_IO.Put_Line (File, "encrypt=false");
          Ada.Text_IO.Put_Line (File, "verify_after=true");
          Ada.Text_IO.Put_Line (File, "retention_after=false");
@@ -1353,6 +1399,7 @@ package body Backup.Jobs is
          Restore_Conflict => Backup.CLI.Conflict_Reject,
          Incremental_From_Archive  => Job.Incremental_From_Archive,
          Incremental_From_Manifest => Job.Incremental_From_Manifest,
+         Incremental_Delta => Job.Incremental_Delta,
          Compression    => Job.Compression,
          Compression_Set => True,
          Symlinks       => Job.Symlinks,
@@ -1844,6 +1891,158 @@ package body Backup.Jobs is
       return Job_Ok;
    end Load_Remote_Managed_Backups;
 
+   Default_Full_Every : constant := 7;
+
+   function Is_Remote (Job : Job_Configuration) return Boolean is
+     (Length (Job.Remote_URL) > 0
+      and then (Job.Upload_Remote or else Job.Sync_Remote));
+
+   --  Pick the archive that the next delta of Job builds on. An empty Parent
+   --  asks for a full archive and Reason says why.
+   procedure Choose_Delta_Parent
+     (Job    : Job_Configuration;
+      Parent : out Unbounded_String;
+      Reason : out Unbounded_String)
+   is
+      Every      : constant Positive :=
+        (if Job.Full_Every = 0 then Default_Full_Every else Job.Full_Every);
+      Candidates : Managed_Backup_Vectors.Vector;
+      Newest     : Managed_Backup;
+      Inventory  : Backup.Remote.Archive_Metadata_Vectors.Vector;
+      Index      : Backup.Deltas.Delta_Index;
+      Status     : Backup.Deltas.Read_Status;
+      Current    : Unbounded_String;
+      Count      : Natural := 0;
+
+      function Uploaded (Path : String) return Boolean is
+        (for some Item of Inventory =>
+           To_String (Item.Archive_Id) = Ada.Directories.Simple_Name (Path)
+           and then not Item.Partial
+           and then Item.Size = Interfaces.Unsigned_64 (Ada.Directories.Size (Path)));
+   begin
+      Parent := Null_Unbounded_String;
+      Reason := Null_Unbounded_String;
+      Load_Managed_Backups
+        (To_String (Job.Output_Path), Job.Output_Naming, Candidates);
+      for Item of Candidates loop
+         if Item.Created_At > Newest.Created_At
+           or else (Item.Created_At = Newest.Created_At and then Item.Path > Newest.Path)
+         then
+            Newest := Item;
+         end if;
+      end loop;
+      if Length (Newest.Path) = 0 then
+         Reason := To_Unbounded_String ("no earlier archive");
+         return;
+      end if;
+
+      if Is_Remote (Job)
+        and then Backup.Remote.Read_Inventory
+          (To_String (Job.Remote_URL), To_String (Job.Output_Path),
+           Job.Remote_Options, Inventory, Reason) /= Backup.Remote.Remote_Ok
+      then
+         Reason := "could not check the remote for earlier archives: " & Reason;
+         return;
+      end if;
+
+      --  Walk the whole chain: a remote delta is useless without its parents.
+      Current := Newest.Path;
+      loop
+         Count := Count + 1;
+         if Count >= Every then
+            Reason := To_Unbounded_String ("full_every reached");
+            return;
+         elsif not Ada.Directories.Exists (To_String (Current)) then
+            Reason := "missing parent archive: " & Current;
+            return;
+         elsif Is_Remote (Job) and then not Uploaded (To_String (Current)) then
+            Reason := "not on the remote: " & Current;
+            return;
+         end if;
+         Status := Backup.Deltas.Read_Index
+           (To_String (Current), Job.Password, Index, Reason);
+         if Status = Backup.Deltas.Read_Failed then
+            return;
+         end if;
+         exit when Status = Backup.Deltas.Read_Full;
+         Current := To_Unbounded_String
+           (Ada.Directories.Compose
+              (Directory_Of (To_String (Current)), To_String (Index.Parent_Name)));
+      end loop;
+      Parent := Newest.Path;
+   end Choose_Delta_Parent;
+
+   --  Take every archive that a kept delta depends on out of Deletions.
+   --  Fails, so that nothing is deleted, when a dependency cannot be read.
+   function Keep_Delta_Parents
+     (Job        : Job_Configuration;
+      Candidates : Managed_Backup_Vectors.Vector;
+      Deletions  : in out Managed_Backup_Vectors.Vector;
+      Diagnostic : out Unbounded_String)
+      return Job_Status
+   is
+      function Name_Of (Item : Managed_Backup) return String is
+        (Ada.Directories.Simple_Name (To_String (Item.Path)));
+
+      --  Remote candidates are named by archive id. Their indexes are read from
+      --  the local copies, which retention leaves alone for remote jobs.
+      function Local_Path (Name : String) return String is
+        (Ada.Directories.Compose
+           (Directory_Of (Normalize_Path (To_String (Job.Output_Path))), Name));
+
+      Visited : Backup.Deltas.Path_Sets.Set;
+      Needed  : Backup.Deltas.Path_Sets.Set;
+      Kept    : Managed_Backup_Vectors.Vector;
+      Index   : Backup.Deltas.Delta_Index;
+   begin
+      Diagnostic := Null_Unbounded_String;
+      if Deletions.Is_Empty then
+         return Job_Ok;
+      end if;
+
+      for Item of Candidates loop
+         if not (for some Other of Deletions => Other.Path = Item.Path) then
+            declare
+               Current : Unbounded_String := To_Unbounded_String (Name_Of (Item));
+            begin
+               while not Visited.Contains (To_String (Current)) loop
+                  Visited.Insert (To_String (Current));
+                  declare
+                     Path : constant String := Local_Path (To_String (Current));
+                  begin
+                     if not Ada.Directories.Exists (Path) then
+                        if Is_Remote (Job) and then Job.Incremental_Delta then
+                           Diagnostic := To_Unbounded_String
+                             ("retention needs the local copy to find the parents of a kept "
+                              & "delta archive: " & Path);
+                           return Job_Retention_Failed;
+                        end if;
+                        exit;
+                     end if;
+                     case Backup.Deltas.Read_Index (Path, Job.Password, Index, Diagnostic) is
+                        when Backup.Deltas.Read_Full =>
+                           exit;
+                        when Backup.Deltas.Read_Delta =>
+                           Current := Index.Parent_Name;
+                           Needed.Include (To_String (Current));
+                        when Backup.Deltas.Read_Failed =>
+                           return Job_Retention_Failed;
+                     end case;
+                  end;
+               end loop;
+            end;
+         end if;
+      end loop;
+
+      for Item of Deletions loop
+         if not Needed.Contains (Name_Of (Item)) then
+            Kept.Append (Item);
+         end if;
+      end loop;
+      Deletions := Kept;
+      return Job_Ok;
+   end Keep_Delta_Parents;
+
    procedure Append_JSON_String
      (Text  : in out Unbounded_String;
       Value : String)
@@ -1913,6 +2112,15 @@ package body Backup.Jobs is
       Job_Report : Unbounded_String;
       Phase_First : Boolean := True;
       Marker_Path : constant String := Job_File & ".running";
+      Full_Reason : Unbounded_String;
+
+      function Delta_Note return String is
+        (if not Job.Incremental_Delta then ""
+         elsif Config.Incremental_Delta then
+            " (delta of "
+            & Ada.Directories.Simple_Name (To_String (Config.Incremental_From_Archive)) & ")"
+         else " (full: " & To_String (Full_Reason) & ")");
+
    begin
       Diagnostic := Null_Unbounded_String;
       Load_Status := Load (Job_File, Job, Diagnostic);
@@ -1935,6 +2143,23 @@ package body Backup.Jobs is
          return Job_Interrupted;
       end if;
 
+      --  Parent selection, the backup and retention may each need it.
+      if Job.Incremental_Delta
+        and then Job.Password.Kind = Backup.Encryption.Password_Prompt
+      then
+         declare
+            use type Backup.Encryption.Envelope_Status;
+            Secret : Unbounded_String;
+         begin
+            if Backup.Encryption.Resolve_Password (Job.Password, Secret, Diagnostic)
+              /= Backup.Encryption.Envelope_Ok
+            then
+               return Job_Backup_Failed;
+            end if;
+            Job.Password := (Kind => Backup.Encryption.Password_Value, Value => Secret);
+         end;
+      end if;
+
       declare
          Marker : Ada.Text_IO.File_Type;
       begin
@@ -1949,7 +2174,22 @@ package body Backup.Jobs is
       end;
 
       To_CLI_Config (Job, Config);
+      if Job.Incremental_Delta and then Length (Job.Incremental_From_Archive) = 0 then
+         Choose_Delta_Parent (Job, Config.Incremental_From_Archive, Full_Reason);
+         Config.Incremental_Delta := Length (Config.Incremental_From_Archive) > 0;
+      end if;
       Workflow_Status := Backup.Workflow.Execute (Config, Diagnostic);
+
+      --  A damaged chain must not stop later backups. Start a new one.
+      if Workflow_Status = Backup.Workflow.Execution_Incremental_Failed
+        and then Length (Job.Incremental_From_Archive) = 0
+        and then Config.Incremental_Delta
+      then
+         Full_Reason := Diagnostic;
+         Config.Incremental_From_Archive := Null_Unbounded_String;
+         Config.Incremental_Delta := False;
+         Workflow_Status := Backup.Workflow.Execute (Config, Diagnostic);
+      end if;
       Append (Job_Report, "{" & Ada.Characters.Latin_1.LF);
       Append (Job_Report, "  ");
       Append_JSON_String (Job_Report, "job");
@@ -1980,11 +2220,11 @@ package body Backup.Jobs is
       if Config.Dry_Run then
          Append_Phase
            (Job_Report, Phase_First, "backup", "ok",
-            "planned " & To_String (Config.Output_Path));
+            "planned " & To_String (Config.Output_Path) & Delta_Note);
       else
          Append_Phase
            (Job_Report, Phase_First, "backup", "ok",
-            "created " & To_String (Config.Output_Path));
+            "created " & To_String (Config.Output_Path) & Delta_Note);
       end if;
 
       if Job.Verify_After and then Config.Dry_Run then
@@ -2004,6 +2244,7 @@ package body Backup.Jobs is
          Verify_Config.Symlinks_Set := False;
          Verify_Config.Incremental_From_Archive := Null_Unbounded_String;
          Verify_Config.Incremental_From_Manifest := Null_Unbounded_String;
+         Verify_Config.Incremental_Delta := False;
          Verify_Status := Backup.Workflow.Execute (Verify_Config, Diagnostic);
          if Verify_Status /= Backup.Workflow.Execution_Ok then
             Append_Phase
@@ -2036,6 +2277,10 @@ package body Backup.Jobs is
             Retention_Status := Select_Retention_Deletions
               (Job.Retention, Ada.Calendar.Clock, Candidates, Deletions,
                Diagnostic);
+         end if;
+         if Retention_Status = Job_Ok then
+            Retention_Status := Keep_Delta_Parents
+              (Job, Candidates, Deletions, Diagnostic);
          end if;
          if Retention_Status /= Job_Ok then
             Append_Phase

@@ -74,6 +74,9 @@ Override the job retention policy for one run. Supported policy families are cou
 .B --incremental-from ARCHIVE, --incremental-from-manifest FILE
 Plan an incremental archive from a previous archive or manifest.
 .TP
+.B --incremental-delta
+With --incremental-from, store only changes. Keep the new archive in the same directory as its parents: verify and extract need all of them.
+.TP
 .B --encrypt, --cipher aes256-gcm
 Write an encrypted archive envelope using the selected cipher.
 .TP

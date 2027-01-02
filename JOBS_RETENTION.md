@@ -66,6 +66,8 @@ format=backup-job-v1
 | `max_total_size` | no | decimal byte count, or empty | Total uncompressed-size limit. Empty means unset. |
 | `incremental_from` | no | existing ordinary archive file | Plan against a previous archive. Mutually exclusive with `incremental_from_manifest`. |
 | `incremental_from_manifest` | no | existing ordinary manifest file | Plan against a previous manifest. Mutually exclusive with `incremental_from`. |
+| `incremental_delta` | no | `true`, `false` | Store only changes. See [delta backups](#delta-backups). Default is `false`. |
+| `full_every` | no | positive count | Archives per delta chain before a new full one. Default is 7. Requires `incremental_delta=true`. |
 | `encrypt` | no | `true`, `false` | Create an encrypted archive envelope. Requires a password source. |
 | `password_file` | conditional | existing ordinary file | Password source for encrypted archive creation or encrypted prior archives. |
 | `password_env` | conditional | non-empty environment variable name | Environment password source. |
@@ -114,6 +116,43 @@ schedule=external
 `output_naming=exact` writes exactly the configured `output` path after filesystem path normalization.
 
 `output_naming=sequence` treats the configured `output` path as a base name. For `output=/backups/home.zip`, the first run selects `/backups/home-000001.zip`; the next run selects the first missing six-digit sequence path. The selection is deterministic and only scans for existence of candidate sequence names.
+
+## Delta backups
+
+Set `incremental_delta=true` with `output_naming=sequence` to store only changes
+since the newest archive of the job:
+
+```text
+output=/backups/home.zip
+output_naming=sequence
+incremental_delta=true
+full_every=7
+retention_after=true
+retention=count:14
+```
+
+A chain starts with a full archive and holds at most `full_every` archives,
+7 by default. The next run then starts a new chain. The job also writes a full
+archive, and names the reason in the `backup` phase of its report, when:
+
+- there is no earlier archive;
+- the newest archive or one of its parents is missing, changed or unreadable;
+- `upload_after` or `sync_after` is set and the remote lacks an archive of the
+  chain, or its inventory cannot be read.
+
+Set `incremental_from` as well to build every delta on one fixed archive. In that
+case `full_every` is not allowed and the job fails if the archive is unusable.
+
+Retention keeps every archive that a kept delta depends on, even beyond the
+policy's limit. A chain is removed once the policy keeps none of its deltas. If a
+kept delta cannot be read, for example after a password change, retention fails
+and deletes nothing.
+
+For remote retention, the job reads dependencies from the local copies. Keep them
+while the remote copies exist. Do not turn off `incremental_delta` while remote
+deltas remain without local copies, because retention then treats them as full
+archives. See [incremental backups](README.md#incremental-backups) for restore
+and storage rules.
 
 ## Retention policies
 

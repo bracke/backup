@@ -11,6 +11,7 @@ with Zlib;
 
 with Hostkit.Fs;
 
+with Backup.Deltas;
 with Backup.Encryption;
 with Backup.Platform;
 with Backup.Restore_Syntax;
@@ -845,8 +846,13 @@ package body Backup.Restore is
       return True;
    end Selected_For_Restore;
 
-   function Extract_Archive
+   --  Restore from one archive. With a Layer, restore only the paths it owns
+   --  and ignore the rest. Without one, a delta archive is verified but left
+   --  for the caller to restore through its chain: Is_Delta is then True.
+   function Extract_One
      (Config     : Backup.CLI.Configuration;
+      Layer      : access constant Backup.Deltas.Layer;
+      Is_Delta   : out Boolean;
       Report     : out Restore_Report;
       Diagnostic : out Unbounded_String)
       return Restore_Status
@@ -881,6 +887,7 @@ package body Backup.Restore is
                                   Has_Manifest => False,
                                   Manifest_OK  => False));
       Diagnostic := Null_Unbounded_String;
+      Is_Delta := False;
 
       if Backup.Encryption.Is_Encrypted (Archive_Name) then
          declare
@@ -928,6 +935,17 @@ package body Backup.Restore is
          Report.Status := Restore_Verify_Failed;
          Cleanup_Temporary;
          return Restore_Verify_Failed;
+      end if;
+
+      if Layer = null
+        and then
+          (for some Item of Report.Verify.Entries =>
+             To_String (Item.Archive_Path) = Backup.Deltas.Index_Path)
+      then
+         Is_Delta := True;
+         Report.Status := Restore_Ok;
+         Cleanup_Temporary;
+         return Restore_Ok;
       end if;
 
       Output_Path_Unsafe := Existing_Component_Is_Symlink
@@ -979,7 +997,11 @@ package body Backup.Restore is
          end if;
 
          for Item of Report.Verify.Entries loop
-            if Item.Kind /= Backup.Verify.Entry_Manifest
+            if Layer /= null
+              and then not Layer.Owned.Contains (To_String (Item.Archive_Path))
+            then
+               null;
+            elsif Item.Kind /= Backup.Verify.Entry_Manifest
               and then not Selected_For_Restore
                 (Config, To_String (Item.Archive_Path))
             then
@@ -1585,6 +1607,53 @@ package body Backup.Restore is
          Report.Status := Restore_Internal_Error;
          Cleanup_Temporary;
          return Restore_Internal_Error;
+   end Extract_One;
+
+   function Extract_Archive
+     (Config     : Backup.CLI.Configuration;
+      Report     : out Restore_Report;
+      Diagnostic : out Unbounded_String)
+      return Restore_Status
+   is
+      Is_Delta : Boolean;
+      Status   : Restore_Status;
+      Chain    : Backup.Deltas.Chain;
+   begin
+      Status := Extract_One (Config, null, Is_Delta, Report, Diagnostic);
+      if Status /= Restore_Ok or else not Is_Delta then
+         return Status;
+      end if;
+
+      --  Check the whole chain before writing the first file.
+      if not Backup.Deltas.Load_Chain
+        (To_String (Config.Output_Path), Config.Password, Chain, Diagnostic)
+      then
+         Report.Status := Restore_Verify_Failed;
+         return Restore_Verify_Failed;
+      end if;
+
+      for Number in Chain.Layers.First_Index .. Chain.Layers.Last_Index loop
+         declare
+            Layer        : aliased constant Backup.Deltas.Layer :=
+              Chain.Layers.Element (Number);
+            Layer_Config : Backup.CLI.Configuration := Config;
+            Layer_Report : Restore_Report;
+         begin
+            if not Layer.Owned.Is_Empty then
+               Layer_Config.Output_Path := Layer.Archive_Path;
+               Status := Extract_One
+                 (Layer_Config, Layer'Access, Is_Delta, Layer_Report, Diagnostic);
+               Report.Items.Append (Layer_Report.Items);
+               Report.Status := Status;
+               if Status /= Restore_Ok then
+                  Diagnostic := Layer.Archive_Path & ": " & Diagnostic;
+                  return Status;
+               end if;
+            end if;
+         end;
+      end loop;
+      Diagnostic := To_Unbounded_String ("archive extraction ok");
+      return Restore_Ok;
    end Extract_Archive;
 
    function Kind_Name (Kind : Backup.Verify.Entry_Kind) return String is

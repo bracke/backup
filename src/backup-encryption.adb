@@ -143,6 +143,9 @@ package body Backup.Encryption is
 
          when Password_Prompt =>
             Password := To_Unbounded_String (Prompt_Password);
+
+         when Password_Value =>
+            Password := Source.Value;
       end case;
 
       if Length (Password) = 0 then
@@ -473,12 +476,33 @@ package body Backup.Encryption is
       end;
    end Is_Encrypted;
 
+   Delta_Line : constant String := "content:delta" & ASCII.LF;
+
+   function Is_Delta_Envelope (Path : String) return Boolean is
+      Marked : constant String := Magic & ASCII.LF & Delta_Line;
+      File   : File_Type;
+      Data   : Stream_Element_Array (1 .. Stream_Element_Offset (Marked'Length));
+      Last   : Stream_Element_Offset;
+   begin
+      Open (File, In_File, Path, Form => "shared=no");
+      Read (File, Data, Last);
+      Close (File);
+      return Last = Data'Last and then To_Text (Data) = Marked;
+   exception
+      when others =>
+         if Is_Open (File) then
+            Close (File);
+         end if;
+         return False;
+   end Is_Delta_Envelope;
+
    function Encrypt_File
      (Plaintext_Path : String;
       Encrypted_Path : String;
       Source         : Password_Source;
       Cipher         : Cipher_Kind;
-      Diagnostic     : out Unbounded_String)
+      Diagnostic     : out Unbounded_String;
+      Is_Delta       : Boolean := False)
       return Envelope_Status
    is
       Password : Unbounded_String;
@@ -554,6 +578,7 @@ package body Backup.Encryption is
                     Hex_Bytes (Wire (Tag_First .. Wire'Last));
                   Header    : constant String :=
                     Magic & ASCII.LF &
+                    (if Is_Delta then Delta_Line else "") &
                     "cipher:" & Cipher_Text_Name & ASCII.LF &
                     "kdf:" & Envelope_KDF & ASCII.LF &
                     "rounds:" & Decimal (Unsigned_64 (Envelope_KDF_Rounds)) &
@@ -690,6 +715,7 @@ package body Backup.Encryption is
                declare
                   Expected_Header : constant String :=
                     Magic & ASCII.LF &
+                    (if Header_Field (Header, "content") = "delta" then Delta_Line else "") &
                     "cipher:" & Cipher & ASCII.LF &
                     "kdf:" & KDF & ASCII.LF &
                     "rounds:" & Rounds_Field & ASCII.LF &

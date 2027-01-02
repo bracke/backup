@@ -49,6 +49,20 @@ package Backup.Zip is
      (Index_Type   => Positive,
       Element_Type => Source_Entry);
 
+   --  What Create_Archive records about a source file besides its content.
+   type File_Metadata is record
+      Dos_Time       : Interfaces.Unsigned_16 := 0;
+      Dos_Date       : Interfaces.Unsigned_16 := 0;
+      External_Attrs : Interfaces.Unsigned_32 := 0;
+      Has_Owner      : Boolean := False;
+      Owner_UID      : Interfaces.Unsigned_32 := 0;
+      Owner_GID      : Interfaces.Unsigned_32 := 0;
+      Xattr_Blob     : Ada.Strings.Unbounded.Unbounded_String;
+   end record;
+
+   function Read_File_Metadata
+     (Path : Backup.Paths.File_System_Path) return File_Metadata;
+
    function Analyze_File
      (Path : Backup.Paths.File_System_Path;
       Crc  : out Interfaces.Unsigned_32;

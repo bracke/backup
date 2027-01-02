@@ -5,6 +5,7 @@ with Interfaces;
 
 with Backup.Catalog;
 with Backup.Compression;
+with Backup.Deltas;
 with Backup.Encryption;
 with Backup.Incremental;
 with Backup.Manifest;
@@ -30,6 +31,7 @@ package body Backup.Workflow is
    use type Backup.Manifest.Build_Result;
    use type Backup.Verify.Verify_Status;
    use type Backup.Restore.Restore_Status;
+   use type Backup.Deltas.Read_Status;
    use type Backup.Incremental.Plan_Status;
    use type Backup.Encryption.Envelope_Status;
    use type Backup.Encryption.Password_Source_Kind;
@@ -295,30 +297,29 @@ package body Backup.Workflow is
       return True;
    end Prepare_Compressed_Payloads;
 
-   procedure Append_Manifest_Entry
-     (Entries          : in out Backup.Zip.Source_Entry_Vectors.Vector;
-      Manifest_Content : Unbounded_String)
+   function Generated_Entry
+     (Path    : String;
+      Content : Unbounded_String) return Backup.Zip.Source_Entry
    is
       Archive : Backup.Paths.Archive_Path;
       Status  : constant Backup.Paths.Validation_Status :=
-        Backup.Paths.Make_Archive_Path
-          (Backup.Manifest.Manifest_Path, Archive);
+        Backup.Paths.Make_Archive_Path (Path, Archive);
    begin
       pragma Assert
         (Status = Backup.Paths.Valid,
-         "manifest archive path is a valid normalized ZIP path");
-      Entries.Append
-        (Backup.Zip.Source_Entry'(Source_Path  => Backup.Paths.Normalize_File_System_Path (""),
-          Archive_Path => Archive,
-          Byte_Size    => 0,
-          Method       => Backup.Zip.Stored,
-          Kind         => Backup.Zip.Source_Generated,
-          Generated    => True,
-          Has_Prepared_Payload  => False,
-          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
-          Prepared_Compressed_Size => 0,
-          Content      => Manifest_Content));
-   end Append_Manifest_Entry;
+         "generated archive path is a valid normalized ZIP path");
+      return
+        (Source_Path  => Backup.Paths.Normalize_File_System_Path (""),
+         Archive_Path => Archive,
+         Byte_Size    => 0,
+         Method       => Backup.Zip.Stored,
+         Kind         => Backup.Zip.Source_Generated,
+         Generated    => True,
+         Has_Prepared_Payload  => False,
+         Prepared_Payload_Path => Null_Unbounded_String,
+         Prepared_Compressed_Size => 0,
+         Content      => Content);
+   end Generated_Entry;
 
    function Kind_Name (Kind : Backup.Scanner.Entry_Kind) return String is
    begin
@@ -597,7 +598,7 @@ package body Backup.Workflow is
                Append (Text, Q ("file"));
             when Backup.Encryption.Password_Env =>
                Append (Text, Q ("env"));
-            when Backup.Encryption.Password_Prompt =>
+            when Backup.Encryption.Password_Prompt | Backup.Encryption.Password_Value =>
                Append (Text, Q ("prompt"));
             when Backup.Encryption.Password_None =>
                Append (Text, "null");
@@ -770,6 +771,7 @@ package body Backup.Workflow is
       Manifest_Text   : Unbounded_String;
       Manifest_Status : Backup.Manifest.Build_Result;
       Incremental_Plan : Backup.Incremental.Plan;
+      Delta_Index_Text : Unbounded_String;
       Incremental_Status : Backup.Incremental.Plan_Status;
       Has_Incremental : constant Boolean :=
         Length (Config.Incremental_From_Archive) > 0
@@ -798,6 +800,24 @@ package body Backup.Workflow is
       pragma Assert
         (To_String (Config.Output_Path)'Length > 0,
          "workflow requires a validated configuration with output path");
+
+      --  These modes may open several archives. Ask for the password once.
+      if Config.Password.Kind = Backup.Encryption.Password_Prompt
+        and then (Config.Verify or else Config.Extract or else Config.Incremental_Delta)
+      then
+         declare
+            Resolved : Backup.CLI.Configuration := Config;
+            Secret   : Unbounded_String;
+         begin
+            if Backup.Encryption.Resolve_Password (Config.Password, Secret, Diagnostic)
+              /= Backup.Encryption.Envelope_Ok
+            then
+               return Execution_Encryption_Failed;
+            end if;
+            Resolved.Password := (Kind => Backup.Encryption.Password_Value, Value => Secret);
+            return Execute (Resolved, Diagnostic);
+         end;
+      end if;
 
       if Config.Restore_Remote then
          declare
@@ -955,6 +975,23 @@ package body Backup.Workflow is
                Delete_If_Exists (To_String (Read_Path));
             end if;
 
+            if Verify_Status = Backup.Verify.Verify_Ok
+              and then
+                (for some Item of Verify_Report.Entries =>
+                   To_String (Item.Archive_Path) = Backup.Deltas.Index_Path)
+            then
+               declare
+                  Chain : Backup.Deltas.Chain;
+               begin
+                  if not Backup.Deltas.Load_Chain
+                    (To_String (Config.Output_Path), Config.Password, Chain, Diagnostic)
+                  then
+                     Verify_Status := Backup.Verify.Verify_Delta_Chain_Broken;
+                     Verify_Report.Status := Verify_Status;
+                  end if;
+               end;
+            end if;
+
             if Config.List_JSON then
                Backup.Verify.Build_JSON_Report (Verify_Report, Diagnostic);
             elsif Verify_Status = Backup.Verify.Verify_Ok then
@@ -1046,6 +1083,46 @@ package body Backup.Workflow is
          return Execution_Size_Limit_Exceeded;
       end if;
 
+      if (for some Item of Report.Entries =>
+            Backup.Paths.To_String (Item.Archive_Path) = Backup.Deltas.Index_Path)
+      then
+         Diagnostic := To_Unbounded_String
+           ("archive path is reserved for delta archives: " & Backup.Deltas.Index_Path);
+         return Execution_Scan_Failed;
+      end if;
+
+      if Config.Incremental_Delta then
+         if not Backup.Deltas.Select_Changes
+           (Parent_Path => To_String (Config.Incremental_From_Archive),
+            Output_Path => To_String (Config.Output_Path),
+            Password    => Config.Password,
+            Entries     => Report.Entries,
+            Plan        => Incremental_Plan,
+            Index_Text  => Delta_Index_Text,
+            Diagnostic  => Diagnostic)
+         then
+            return Execution_Incremental_Failed;
+         end if;
+         Backup.Incremental.Append_Skipped_From_Report (Incremental_Plan, Report);
+      elsif Length (Config.Incremental_From_Archive) > 0 then
+         declare
+            Index  : Backup.Deltas.Delta_Index;
+            Status : constant Backup.Deltas.Read_Status := Backup.Deltas.Read_Index
+              (To_String (Config.Incremental_From_Archive), Config.Password,
+               Index, Diagnostic);
+         begin
+            --  A delta lists only its own changes, so a full plan against it
+            --  would report everything else as added.
+            if Status /= Backup.Deltas.Read_Full then
+               if Status = Backup.Deltas.Read_Delta then
+                  Diagnostic := "incremental archive is a delta; use incremental delta mode: "
+                    & Config.Incremental_From_Archive;
+               end if;
+               return Execution_Incremental_Failed;
+            end if;
+         end;
+      end if;
+
       if (Config.Manifest or else Config.List_JSON)
         and then not Config.Dry_Run
       then
@@ -1068,7 +1145,7 @@ package body Backup.Workflow is
          end if;
       end if;
 
-      if Has_Incremental then
+      if Has_Incremental and then not Config.Incremental_Delta then
          if Length (Config.Incremental_From_Archive) > 0 then
             Incremental_Status := Backup.Incremental.Build_From_Archive
               (To_String (Config.Incremental_From_Archive),
@@ -1159,8 +1236,12 @@ package body Backup.Workflow is
       end if;
 
       Convert_To_Zip_Entries (Report.Entries, Zip_Entries);
+      if Config.Incremental_Delta then
+         --  Readers expect the index at the start of the file.
+         Zip_Entries.Prepend (Generated_Entry (Backup.Deltas.Index_Path, Delta_Index_Text));
+      end if;
       if Config.Manifest then
-         Append_Manifest_Entry (Zip_Entries, Manifest_Text);
+         Zip_Entries.Append (Generated_Entry (Backup.Manifest.Manifest_Path, Manifest_Text));
       end if;
 
       if Config.Encrypt then
@@ -1183,7 +1264,8 @@ package body Backup.Workflow is
 
             Envelope_Status := Backup.Encryption.Encrypt_File
               (Plain_Path, Encrypted_Path,
-               Config.Password, Config.Cipher, Diagnostic);
+               Config.Password, Config.Cipher, Diagnostic,
+               Is_Delta => Config.Incremental_Delta);
             Delete_If_Exists (Plain_Path);
             if Envelope_Status /= Backup.Encryption.Envelope_Ok then
                Delete_If_Exists (Encrypted_Path);

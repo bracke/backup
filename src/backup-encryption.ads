@@ -8,7 +8,9 @@ package Backup.Encryption is
      (Password_None,
       Password_File,
       Password_Env,
-      Password_Prompt);
+      Password_Prompt,
+      --  Value is the password itself, already resolved from another source.
+      Password_Value);
 
    type Password_Source is record
       Kind  : Password_Source_Kind := Password_None;
@@ -45,12 +47,19 @@ package Backup.Encryption is
 
    function Is_Encrypted (Path : String) return Boolean;
 
+   --  Whether the envelope header marks its content as a delta archive.
+   --  The header is readable without the password and is not authenticated.
+   function Is_Delta_Envelope (Path : String) return Boolean;
+
+   --  Is_Delta adds the marker that Is_Delta_Envelope reads. Releases without
+   --  delta support reject such an envelope.
    function Encrypt_File
      (Plaintext_Path : String;
       Encrypted_Path : String;
       Source         : Password_Source;
       Cipher         : Cipher_Kind;
-      Diagnostic     : out Ada.Strings.Unbounded.Unbounded_String)
+      Diagnostic     : out Ada.Strings.Unbounded.Unbounded_String;
+      Is_Delta       : Boolean := False)
       return Envelope_Status;
 
    function Decrypt_File

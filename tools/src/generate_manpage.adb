@@ -96,6 +96,10 @@ procedure Generate_Manpage is
       ".B --incremental-from ARCHIVE, --incremental-from-manifest FILE" & ASCII.LF &
       "Plan an incremental archive from a previous archive or manifest." & ASCII.LF &
       ".TP" & ASCII.LF &
+      ".B --incremental-delta" & ASCII.LF &
+      "With --incremental-from, store only changes. Keep the new archive in the same directory as its parents: "
+        & "verify and extract need all of them." & ASCII.LF &
+      ".TP" & ASCII.LF &
       ".B --encrypt, --cipher aes256-gcm" & ASCII.LF &
       "Write an encrypted archive envelope using the selected cipher." & ASCII.LF &
       ".TP" & ASCII.LF &

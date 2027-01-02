@@ -188,6 +188,8 @@ procedure Backup_Proton_CLI_Tests is
       end;
    end Exercise;
 begin
+   --  The checks compare the English messages of the programs they start.
+   Ada.Environment_Variables.Set ("LC_ALL", "C");
    if Argument_Count > 0 then
       Fixture;
       return;

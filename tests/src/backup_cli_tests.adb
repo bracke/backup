@@ -1,6 +1,7 @@
 with Ada.Command_Line;
 with Ada.Containers;
 with Ada.Directories;
+with Ada.Environment_Variables;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 
@@ -315,6 +316,31 @@ begin
    Check (Config.Json_Errors, "json-errors parsed");
    Expect_JSON_Error_Runtime (Temp_Dir & "/json-errors.out");
    Expect_Help_Advanced_Runtime (Temp_Dir & "/help-advanced.out");
+   --  Messages follow the language of the user. Paths, options and JSON do not.
+   declare
+      Started : Boolean;
+      Code    : Integer;
+      Output  : Unbounded_String;
+      Old     : constant String := Ada.Environment_Variables.Value ("LC_ALL", "");
+   begin
+      Ada.Environment_Variables.Set ("LC_ALL", "da_DK.UTF-8");
+      Run_Backup ("--bogus", Temp_Dir & "/da.out", Started, Code, Output);
+      Check
+        (Started and then Code /= 0 and then Index (Output, "backup: Ukendt tilvalg: --bogus") > 0,
+         "errors are translated: " & To_String (Output));
+      Run_Backup ("--json-errors --bogus", Temp_Dir & "/da.json", Started, Code, Output);
+      Check (Started and then Index (Output, """unknown option: --bogus""") > 0, "JSON errors stay English");
+      Ada.Environment_Variables.Set ("LC_ALL", "de_AT.UTF-8");
+      Run_Backup ("--help", Temp_Dir & "/de.out", Started, Code, Output);
+      Check
+        (Started and then Code = 0 and then Index (Output, "Aufruf:") > 0
+         and then Index (Output, "backup --list ARCHIVE.zip") > 0,
+         "help is translated: " & To_String (Output));
+      Ada.Environment_Variables.Set ("LC_ALL", "fr_FR.UTF-8");
+      Run_Backup ("--bogus", Temp_Dir & "/fr.out", Started, Code, Output);
+      Check (Started and then Index (Output, "unknown option: --bogus") > 0, "other languages get English");
+      Ada.Environment_Variables.Set ("LC_ALL", (if Old = "" then "C" else Old));
+   end;
    --  The report of --list must reach the terminal, not only its caller.
    declare
       Archive : constant String := Temp_Dir & "/listed.zip";

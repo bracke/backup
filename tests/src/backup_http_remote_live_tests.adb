@@ -1,4 +1,5 @@
 with Ada.Command_Line;
+with Ada.Environment_Variables;
 with Ada.Directories;
 with Ada.Streams;
 with Ada.Streams.Stream_IO;
@@ -1669,6 +1670,8 @@ procedure Backup_HTTP_Remote_Live_Tests is
    Diagnostic : Unbounded_String;
    Inventory : Backup.Remote.Archive_Metadata_Vectors.Vector;
 begin
+   --  The checks compare the English messages of the programs they start.
+   Ada.Environment_Variables.Set ("LC_ALL", "C");
    if Ada.Directories.Exists (Root) then
       Project_Tools.Files.Delete_Tree (Root);
    end if;

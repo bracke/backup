@@ -1,4 +1,5 @@
 with Ada.Command_Line;
+with Ada.Environment_Variables;
 with Ada.Directories;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
@@ -264,6 +265,8 @@ procedure Backup_Desktop_Tests is
    end Test_View;
 
 begin
+   --  The checks compare the English messages of the programs they start.
+   Ada.Environment_Variables.Set ("LC_ALL", "C");
    Check (Hostkit.Private_Paths.Ensure_Directory (State), "the state folder is private");
    Ada.Directories.Create_Directory (Root & "/local");
    Files.Write_Raw_File (Root & "/session", "");

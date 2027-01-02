@@ -118,6 +118,8 @@ procedure Backup_Proton_Recovery_Tests is
          raise;
    end Parent;
 begin
+   --  The checks compare the English messages of the programs they start.
+   Ada.Environment_Variables.Set ("LC_ALL", "C");
    if Cmd.Argument_Count = 0 then
       Parent;
    elsif Cmd.Argument_Count = 1 and then Cmd.Argument (1) in "marker" | "before-copy" | "after-copy" | "limit" | "fresh"

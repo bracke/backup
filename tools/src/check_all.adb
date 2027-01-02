@@ -1,4 +1,5 @@
 with Ada.Command_Line;
+with Ada.Environment_Variables;
 with Ada.Directories;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
@@ -145,6 +146,8 @@ procedure Check_All is
    end Require_Alire_GNAT_15;
 
 begin
+   --  The checks compare the English messages of the programs they start.
+   Ada.Environment_Variables.Set ("LC_ALL", "C");
    if not Project_Tools.Files.File_Exists (Root & "/backup.gpr") then
       Ada.Text_IO.Put_Line
         (Ada.Text_IO.Standard_Error,

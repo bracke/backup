@@ -95,7 +95,7 @@ package body Backup.CLI is
          Put_Styled_Line
            (Localized (Key, "version", Backup_Config.Crate_Version), Role);
       else
-         Put_Styled_Line (Localized (Key), Role);
+         Put_Styled_Line (Backup.Messages.Translate (Localized (Key), Labels => True), Role);
       end if;
    end Emit_Help_Line;
 
@@ -687,7 +687,7 @@ package body Backup.CLI is
       if JSON_Errors then
          Ada.Text_IO.Put_Line (Error_JSON (Message));
       else
-         Put_Styled_Error (Localized ("error.prefix", "message", Message));
+         Put_Styled_Error (Localized ("error.prefix", "message", Backup.Messages.Translate (Message)));
       end if;
    end Emit_Error;
 

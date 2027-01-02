@@ -1,3 +1,4 @@
+with Ada.Characters.Handling;
 with Ada.Command_Line;
 with Ada.Containers.Vectors;
 with Ada.Strings.Unbounded;
@@ -136,6 +137,48 @@ procedure Generate_CLI_Surface is
       Emit_Trimmed ("docs/CLI_SURFACE.md", S (T));
    end Generate_Doc;
 
+   --  The key that Backup.Messages looks a text up by.
+   function Text_Key (Text : String) return String is
+      Result : Unbounded_String := To_Unbounded_String ("text.");
+      Gap    : Boolean := False;
+      First  : Boolean := True;
+   begin
+      for Ch of Text loop
+         if Ch in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' then
+            if Gap and then not First then
+               Append (Result, '_');
+            end if;
+            Append (Result, Ada.Characters.Handling.To_Lower (Ch));
+            Gap := False;
+            First := False;
+         else
+            Gap := True;
+         end if;
+      end loop;
+      return S (Result);
+   end Text_Key;
+
+   --  A row "text|ENGLISH|GERMAN|DANISH".
+   procedure Append_Translations (T : in out Unbounded_String; R : Row) is
+      Key : constant String := Text_Key (S (R.F2));
+
+      procedure Add (Locale : String; Text : Unbounded_String) is
+         Line : constant String := Locale & "." & Key & " = ";
+      begin
+         --  Apostrophes and braces have a meaning in the catalog.
+         if Length (Text) = 0 or else (for some Ch of S (Text) => Ch in ''' | '{' | '}') then
+            Backup_Tool_Support.Fail ("bad " & Locale & " translation of: " & S (R.F2));
+         elsif Index (T, ASCII.LF & Line) > 0 then
+            Backup_Tool_Support.Fail ("text is translated twice: " & S (R.F2));
+         end if;
+         Append (T, ASCII.LF & Line & S (Text));
+      end Add;
+   begin
+      Add ("en", R.F2);
+      Add ("de", R.F3);
+      Add ("da", R.F4);
+   end Append_Translations;
+
    procedure Generate_Catalog is
       T : Unbounded_String;
    begin
@@ -148,6 +191,11 @@ procedure Generate_CLI_Surface is
          end if;
       end loop;
       Append (T, "en.error.prefix = backup: {message}");
+      for R of Rows loop
+         if S (R.Tag) = "text" then
+            Append_Translations (T, R);
+         end if;
+      end loop;
       Emit ("share/backup/messages.catalog", S (T));
    end Generate_Catalog;
 

@@ -326,6 +326,25 @@ post-backup verification, retention, remote upload/sync, catalog indexing, and
 complete key reference, retention policies, execution marker behavior, and
 failure semantics.
 
+## Language
+
+Help and the most common error messages are available in German and Danish. `backup`
+takes the language from `LC_ALL`, `LC_MESSAGES` or `LANG`, in this order, and uses
+English for all others:
+
+```sh
+LC_ALL=da_DK.UTF-8 backup --help
+LC_ALL=C backup --verify ARCHIVE.zip
+```
+
+Option names, reports, less common errors, most Proton Drive messages, the desktop
+window and the guides are in English only. So is everything meant for programs:
+`--list-json`, `--json-errors` and job reports do not change with the language.
+On Windows, set one of the variables to get another language.
+
+The texts are the `text|ENGLISH|GERMAN|DANISH` rows in `tools/cli_surface.conf`.
+After a change, rebuild the tools and run `tools/bin/generate_cli_surface`.
+
 ## Installed User Files
 
 The install target includes user-facing support files under `share`: localized

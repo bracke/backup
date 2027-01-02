@@ -147,6 +147,74 @@ package body Backup.Messages is
       return "";
    end Parent_Locale;
 
+   --  The catalog key for a text: lower-case words joined by underscores. The
+   --  generator of the catalog makes the same keys.
+   function Text_Key (Text : String) return String is
+      Result : Unbounded_String := To_Unbounded_String ("text.");
+      Gap    : Boolean := False;
+      First  : Boolean := True;
+   begin
+      for Ch of Text loop
+         if Ada.Characters.Handling.Is_Alphanumeric (Ch) and then Character'Pos (Ch) < 128 then
+            if Gap and then not First then
+               Append (Result, '_');
+            end if;
+            Append (Result, Ada.Characters.Handling.To_Lower (Ch));
+            Gap := False;
+            First := False;
+         else
+            Gap := True;
+         end if;
+      end loop;
+      return To_String (Result);
+   end Text_Key;
+
+   function Translate (Text : String; Labels : Boolean := False) return String is
+
+      --  Blanks at the start and a colon at the end are kept.
+      function Part (Text : String) return String is
+         First  : Positive := Text'First;
+         Last   : Natural := Text'Last;
+         Name   : Unbounded_String := Locale;
+         Output : Unbounded_String;
+         Args   : Standard.Messages.Arguments.Arguments;
+      begin
+         while First <= Last and then Text (First) = ' ' loop
+            First := First + 1;
+         end loop;
+         if First <= Last and then Text (Last) = ':' then
+            Last := Last - 1;
+         end if;
+         --  A single word in an error is more likely a file name.
+         if First > Last
+           or else (not Labels and then (for all Ch of Text (First .. Last) => Ch /= ' '))
+         then
+            return Text;
+         end if;
+         while Length (Name) > 0 loop
+            if Render_Once (To_String (Name), Text_Key (Text (First .. Last)), Args, Output) then
+               return Text (Text'First .. First - 1) & To_String (Output) & Text (Last + 1 .. Text'Last);
+            end if;
+            Name := To_Unbounded_String (Parent_Locale (To_String (Name)));
+         end loop;
+         return Text;
+      end Part;
+
+      Result : Unbounded_String;
+      First  : Positive := Text'First;
+   begin
+      if Locale = "en" then
+         return Text;
+      end if;
+      for I in Text'First .. Text'Last - 1 loop
+         if Text (I .. I + 1) = ": " and then I >= First then
+            Append (Result, Part (Text (First .. I - 1)) & ": ");
+            First := I + 2;
+         end if;
+      end loop;
+      return To_String (Result) & Part (Text (First .. Text'Last));
+   end Translate;
+
    function Render (Key : String; Args : Standard.Messages.Arguments.Arguments)
       return String
    is

@@ -2903,6 +2903,8 @@ procedure Backup_Proton_Native_Tests is
    end Check_Packets;
 
 begin
+   --  The checks compare the English messages of the programs they start.
+   Ada.Environment_Variables.Set ("LC_ALL", "C");
    Ada.Environment_Variables.Clear ("BACKUP_PROTON_KT_EPOCH");
    Ada.Environment_Variables.Clear ("BACKUP_PROTON_KT_TREE_HASH");
    declare

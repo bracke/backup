@@ -27,7 +27,7 @@ tools/bin/check_all
 
 `backup_http_remote_live_tests` starts an Ada loopback HTTP fixture with `GNAT.Sockets` and exercises HTTP remote upload, GET verification, download, delete, inventory reads, and index publishing. `tools/bin/check_all` runs it after the active unit-style test runner.
 
-CI runs `tests`, `backup_http_remote_live_tests` and `backup_proton_native_tests` on `windows-latest` and `macos-15-intel` after building the test project, so Windows and macOS coverage are execution coverage rather than build-only coverage.
+CI runs `tests`, `backup_http_remote_live_tests` and `backup_proton_native_tests` on `windows-latest`, `macos-15-intel` and ARM Linux (`ubuntu-24.04-arm`) after building the test project, so Windows and macOS coverage are execution coverage rather than build-only coverage.
 
 ## Always-On Provider Simulation
 

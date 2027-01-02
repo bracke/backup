@@ -35,7 +35,7 @@ The checker requires:
 - `tests/alire.toml` pins the root crate and `tests/tests.gpr` builds the active runner for all 16 test procedures
 - `tests/bin/tests` passes the active stable test suite
 - `tests/bin/backup_http_remote_live_tests` runs the deterministic local Ada HTTP/HTTPS fixture for upload, download, verify, index, delete, auth, TLS, and retry coverage
-- CI is wired to run `tools/bin/check_all` on Linux
+- CI is wired to run `tools/bin/check_all` on Linux; an ARM Linux job builds the programs and runs the tests without the proofs
 - CI checks out every local sibling pin, including `terminal_styles` and `i18n`
 - CI builds the main project and runs the general, HTTP and native Proton tests on `windows-latest` and `macos-15-intel`
 - the release checker is built through `tools/tools.gpr` against the sibling `project_tools` library

@@ -160,6 +160,58 @@ jobs:
           export BACKUP_PROTON_MAILBOX_PASSWORD_FILE="$dir/mailbox"
           tools/bin/check_proton_drive_compatibility
 
+  linux-arm-check:
+    # The full checklist runs on x86-64. There is no GNATprove for ARM Linux.
+    name: Linux ARM build check
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Check out backup
+        uses: actions/checkout@v7
+        with:
+          path: backup
+      - name: Check out sibling crates (transitive pin closure)
+        uses: bracke/project_tools/.github/actions/checkout-ada-siblings@main
+        with:
+          root: backup
+      - name: Set up Alire
+        uses: alire-project/setup-alire@v6
+        with:
+          toolchain: gnat_native=15.2.1 gprbuild
+      - name: Raise Alire solver timeout so slow runners get a complete solution
+        shell: bash
+        run: alr settings --global --set solver.timeout 600
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libsodium-dev libssl-dev libvulkan-dev libglfw3-dev mesa-vulkan-drivers xvfb fonts-dejavu-core \
+            libxcursor-dev libxxf86vm-dev libxrandr-dev libxinerama-dev libxi-dev
+      - name: Build backup
+        working-directory: backup
+        run: alr --non-interactive build
+      - name: Build tests
+        working-directory: backup/tests
+        run: alr --non-interactive build
+      - name: Run active tests
+        working-directory: backup/tests
+        run: ./bin/tests
+      - name: Run HTTP remote live tests
+        working-directory: backup/tests
+        run: ./bin/backup_http_remote_live_tests
+      - name: Run desktop tests and draw the window (software Vulkan)
+        working-directory: backup
+        run: |
+          tests/bin/backup_desktop_tests bin/backup
+          state="$(mktemp -d)"
+          xvfb-run -a bin/backup_desktop --program bin/backup --smoke "$state"
+      - name: Proton recovery and native transfers
+        working-directory: backup
+        env:
+          BACKUP_TEST_SODIUM: "1"
+        run: |
+          tests/bin/backup_proton_recovery_tests
+          tests/bin/backup_proton_native_tests
+
   windows-build-check:
     name: Windows native build check
     runs-on: windows-latest

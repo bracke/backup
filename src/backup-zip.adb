@@ -346,35 +346,37 @@ package body Backup.Zip is
          return Write_Unreadable_Source;
    end Analyze_Source;
 
+   --  Pass Content on in pieces that fit on the stack. Indexes and manifests of
+   --  large backups take many megabytes.
+   procedure For_Each_Piece
+     (Content : Unbounded_String;
+      Process : not null access procedure (Bytes : Stream_Element_Array))
+   is
+      Piece_Size : constant := 65_536;
+      Bytes      : Stream_Element_Array (1 .. Piece_Size);
+      First      : Positive := 1;
+      Count      : Natural;
+   begin
+      while First <= Length (Content) loop
+         Count := Natural'Min (Piece_Size, Length (Content) - First + 1);
+         for I in 1 .. Count loop
+            Bytes (Stream_Element_Offset (I)) :=
+              Stream_Element (Character'Pos (Element (Content, First + I - 1)));
+         end loop;
+         Process (Bytes (1 .. Stream_Element_Offset (Count)));
+         First := First + Count;
+      end loop;
+   end For_Each_Piece;
+
    function Analyze_Content
      (Content : Unbounded_String;
       Crc     : out Unsigned_32;
       Size    : out Unsigned_64)
       return Write_Result
    is
-      Text      : constant String := To_String (Content);
-      Crc_State : CryptoLib.Checksums.CRC32_State;
    begin
-      Crc := 0;
-      Size := Unsigned_64 (Text'Length);
-      if Text'Length = 0 then
-         Crc := 0;
-         return Write_Ok;
-      end if;
-
-      declare
-         Buffer : Stream_Element_Array
-           (1 .. Stream_Element_Offset (Text'Length));
-         Pos    : Stream_Element_Offset := Buffer'First;
-      begin
-         for Ch of Text loop
-            Buffer (Pos) := Stream_Element (Character'Pos (Ch));
-            Pos := Pos + 1;
-         end loop;
-         CryptoLib.Checksums.CRC32_Reset (Crc_State);
-         CryptoLib.Checksums.CRC32_Update (Crc_State, Buffer);
-      end;
-      Crc := CryptoLib.Checksums.CRC32_Value (Crc_State);
+      Crc := Crc32_Of_Text (Content);
+      Size := Unsigned_64 (Length (Content));
       return Write_Ok;
    end Analyze_Content;
 
@@ -408,26 +410,19 @@ package body Backup.Zip is
      (Text : Unbounded_String)
       return Unsigned_32
    is
-      Source : constant String := To_String (Text);
+      State : CryptoLib.Checksums.CRC32_State;
+
+      procedure Update (Bytes : Stream_Element_Array) is
+      begin
+         CryptoLib.Checksums.CRC32_Update (State, Bytes);
+      end Update;
    begin
-      if Source'Length = 0 then
+      if Length (Text) = 0 then
          return 0;
       end if;
-
-      declare
-         Bytes : Stream_Element_Array
-           (1 .. Stream_Element_Offset (Source'Length));
-         State : CryptoLib.Checksums.CRC32_State;
-      begin
-         for I in Bytes'Range loop
-            Bytes (I) :=
-              Stream_Element
-                (Character'Pos (Source (Source'First + Natural (I) - 1)));
-         end loop;
-         CryptoLib.Checksums.CRC32_Reset (State);
-         CryptoLib.Checksums.CRC32_Update (State, Bytes);
-         return CryptoLib.Checksums.CRC32_Value (State);
-      end;
+      CryptoLib.Checksums.CRC32_Reset (State);
+      For_Each_Piece (Text, Update'Access);
+      return CryptoLib.Checksums.CRC32_Value (State);
    end Crc32_Of_Text;
 
    function Copy_Content
@@ -435,23 +430,12 @@ package body Backup.Zip is
       Output  : in out File_Type)
       return Write_Result
    is
-      Text : constant String := To_String (Content);
-   begin
-      if Text'Length = 0 then
-         return Write_Ok;
-      end if;
-
-      declare
-         Bytes : Stream_Element_Array
-           (1 .. Stream_Element_Offset (Text'Length));
-         Pos   : Stream_Element_Offset := Bytes'First;
+      procedure Put (Bytes : Stream_Element_Array) is
       begin
-         for Ch of Text loop
-            Bytes (Pos) := Stream_Element (Character'Pos (Ch));
-            Pos := Pos + 1;
-         end loop;
          Write (Output, Bytes);
-      end;
+      end Put;
+   begin
+      For_Each_Piece (Content, Put'Access);
       return Write_Ok;
    exception
       when others =>

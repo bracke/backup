@@ -1,4 +1,5 @@
 with Ada.Containers;
+with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Directories;
 with Ada.Text_IO;
 
@@ -277,38 +278,18 @@ package body Backup.Incremental is
           To_String (Prior.Link_Target);
    end Same_Content;
 
-   function Find_Prior
-     (Prior : Prior_Vectors.Vector;
-      Name  : String)
-      return Natural
-   is
-   begin
-      if Prior.Is_Empty then
-         return 0;
-      end if;
+   package Position_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type     => String,
+      Element_Type => Positive);
 
-      for Index in Prior.First_Index .. Prior.Last_Index loop
-         if To_String (Prior.Element (Index).Archive_Path) = Name then
-            return Index;
-         end if;
-      end loop;
-      return 0;
-   end Find_Prior;
-
-   function Has_Duplicate
-     (Prior      : Prior_Vectors.Vector;
-      Candidate  : String)
-      return Boolean
-   is
-      Count : Natural := 0;
+   function Positions_Of (Prior : Prior_Vectors.Vector) return Position_Maps.Map is
    begin
-      for Item of Prior loop
-         if To_String (Item.Archive_Path) = Candidate then
-            Count := Count + 1;
-         end if;
-      end loop;
-      return Count > 1;
-   end Has_Duplicate;
+      return Result : Position_Maps.Map do
+         for Index in Prior.First_Index .. Prior.Last_Index loop
+            Result.Insert (To_String (Prior (Index).Archive_Path), Index);
+         end loop;
+      end return;
+   end Positions_Of;
 
    function Validate_Prior
      (Prior      : Prior_Vectors.Vector;
@@ -317,6 +298,7 @@ package body Backup.Incremental is
    is
       Archive : Backup.Paths.Archive_Path;
       Status  : Backup.Paths.Validation_Status;
+      Seen    : Position_Maps.Map;
    begin
       for Item of Prior loop
          Status := Backup.Paths.Make_Archive_Path
@@ -331,12 +313,13 @@ package body Backup.Incremental is
            (Backup.Paths.To_String (Archive)'Length > 0,
             "validated prior archive path remains non-empty");
 
-         if Has_Duplicate (Prior, To_String (Item.Archive_Path)) then
+         if Seen.Contains (To_String (Item.Archive_Path)) then
             Diagnostic := To_Unbounded_String
               ("duplicate prior archive path: " &
                To_String (Item.Archive_Path));
             return Plan_Duplicate_Archive_Path;
          end if;
+         Seen.Insert (To_String (Item.Archive_Path), 1);
 
          if Item.Method /= 0 and then Item.Method /= 8 then
             Diagnostic := To_Unbounded_String
@@ -365,6 +348,8 @@ package body Backup.Incremental is
       Pos    : Natural := 0;
       Match  : Natural;
       Prior_Item : Prior_Entry;
+      Prior_Paths   : Position_Maps.Map;
+      Current_Paths : Position_Maps.Map;
    begin
       Result :=
         (Strategy       => Synthetic_Full_Archive,
@@ -380,20 +365,16 @@ package body Backup.Incremental is
       if Status /= Plan_Ok then
          return Status;
       end if;
+      Prior_Paths := Positions_Of (Prior);
 
       for Current_Item of Current loop
          Pos := Pos + 1;
-         if Result.Items.Length > 0 then
-            for Existing of Result.Items loop
-               if To_String (Existing.Archive_Path) = Path_At (Current_Item)
-               then
-                  Diagnostic := To_Unbounded_String
-                    ("duplicate current archive path: " &
-                     Path_At (Current_Item));
-                  return Plan_Duplicate_Archive_Path;
-               end if;
-            end loop;
+         if Current_Paths.Contains (Path_At (Current_Item)) then
+            Diagnostic := To_Unbounded_String
+              ("duplicate current archive path: " & Path_At (Current_Item));
+            return Plan_Duplicate_Archive_Path;
          end if;
+         Current_Paths.Insert (Path_At (Current_Item), Pos);
 
          Status := Current_Metadata (Current_Item, Pos, Item);
          if Status /= Plan_Ok then
@@ -402,7 +383,8 @@ package body Backup.Incremental is
             return Status;
          end if;
 
-         Match := Find_Prior (Prior, Path_At (Current_Item));
+         Match :=
+           (if Prior_Paths.Contains (Path_At (Current_Item)) then Prior_Paths (Path_At (Current_Item)) else 0);
          if Match = 0 then
             Item.Decision := Decision_Added;
          else

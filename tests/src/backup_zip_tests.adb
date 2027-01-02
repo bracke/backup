@@ -1085,6 +1085,29 @@ begin
       end if;
    end;
 
+
+   --  The index of a large backup must not have to fit on the stack.
+   declare
+      Entries : Backup.Zip.Source_Entry_Vectors.Vector;
+      Name    : Backup.Paths.Archive_Path;
+      Large   : constant Ada.Strings.Unbounded.Unbounded_String := Ada.Strings.Unbounded."*" (12_000_000, 'x');
+   begin
+      Ada.Directories.Create_Path (Root);
+      Check (Backup.Paths.Make_Archive_Path ("large.txt", Name) = Backup.Paths.Valid, "large generated entry path");
+      Entries.Append
+        (Backup.Zip.Source_Entry'
+           (Source_Path  => Backup.Paths.Normalize_File_System_Path (""),
+            Archive_Path => Name,
+            Kind         => Backup.Zip.Source_Generated,
+            Generated    => True,
+            Content      => Large,
+            others       => <>));
+      Check
+        (Backup.Zip.Create_Archive (Root & "/large-generated.zip", Entries) = Backup.Zip.Write_Ok,
+         "a large generated entry is written");
+      Ada.Directories.Delete_File (Root & "/large-generated.zip");
+   end;
+
    if Failures = 0 then
       Ada.Text_IO.Put_Line ("backup ZIP tests passed");
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Success);

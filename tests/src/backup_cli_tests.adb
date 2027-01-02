@@ -315,6 +315,21 @@ begin
    Check (Config.Json_Errors, "json-errors parsed");
    Expect_JSON_Error_Runtime (Temp_Dir & "/json-errors.out");
    Expect_Help_Advanced_Runtime (Temp_Dir & "/help-advanced.out");
+   --  The report of --list must reach the terminal, not only its caller.
+   declare
+      Archive : constant String := Temp_Dir & "/listed.zip";
+      Started : Boolean;
+      Code    : Integer;
+      Output  : Unbounded_String;
+   begin
+      Run_Backup (Archive & " " & Ignore_1, Temp_Dir & "/create.out", Started, Code, Output);
+      Check (Started and then Code = 0, "binary creates an archive to list: " & To_String (Output));
+      Run_Backup ("--list " & Archive, Temp_Dir & "/list.out", Started, Code, Output);
+      Check
+        (Started and then Code = 0
+         and then Index (Output, Ada.Directories.Simple_Name (Ignore_1)) > 0,
+         "binary prints the archive listing: " & To_String (Output));
+   end;
 
    Expect_OK ("verify invocation", Args ("--verify", "out.zip"), Config);
    Check (Config.Verify, "verify parsed");

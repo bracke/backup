@@ -180,31 +180,7 @@ package body Backup.Scanner is
          return False;
    end Output_Is_Inside_Input;
 
-   procedure Sort_Strings (Items : in out String_Vectors.Vector) is
-      Changed : Boolean := True;
-   begin
-      if Items.Length <= 1 then
-         return;
-      end if;
-
-      while Changed loop
-         Changed := False;
-         for Index in Items.First_Index
-           .. Positive'Pred (Items.Last_Index)
-         loop
-            if Items.Element (Index + 1) < Items.Element (Index) then
-               declare
-                  Left  : constant String := Items.Element (Index);
-                  Right : constant String := Items.Element (Index + 1);
-               begin
-                  Items.Replace_Element (Index, Right);
-                  Items.Replace_Element (Index + 1, Left);
-                  Changed := True;
-               end;
-            end if;
-         end loop;
-      end loop;
-   end Sort_Strings;
+   package String_Sorting is new String_Vectors.Generic_Sorting;
 
    function Directory_Children
      (Directory_Path : String;
@@ -238,7 +214,7 @@ package body Backup.Scanner is
       end loop;
 
       Ada.Directories.End_Search (Search);
-      Sort_Strings (Children);
+      String_Sorting.Sort (Children);
       return Scan_Ok;
    exception
       when others =>

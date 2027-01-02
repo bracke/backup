@@ -3968,7 +3968,8 @@ package body Backup.CLI is
          return Failure;
       end if;
 
-      if (Config.Dry_Run or else Config.List_JSON or else Config.Verify or else Config.Extract)
+      if (Config.Dry_Run or else Config.List_JSON or else Config.List_Archive or else Config.Verify
+          or else Config.Extract)
         and then Length (Diagnostic) > 0
       then
          Ada.Text_IO.Put (To_String (Diagnostic));

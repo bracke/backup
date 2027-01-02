@@ -47,6 +47,11 @@ changes are in `git log`.
 
 ### Fixed
 
+- `--list` without `--list-json` prints its report again.
+- `--dedup` works for backups with tens of thousands of files, where writing the
+  archive failed.
+- Scanning folders with many files, and planning incrementals for them, is much
+  faster.
 - Files over 4 GiB can be stored and read back in every compression format.
 - Restored files get their original modification time in every time zone.
 - File permissions are stored as they are, not only as 0644 or 0755.

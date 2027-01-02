@@ -70,6 +70,8 @@ package Backup.CLI is
       Output_Dir     : Ada.Strings.Unbounded.Unbounded_String;
       Restore_Only   : String_Vectors.Vector;
       Restore_Exclude : String_Vectors.Vector;
+      --  The same values as written: ignore rules when creating an archive.
+      Exclude_Patterns : String_Vectors.Vector;
       Restore_Conflict : Restore_Conflict_Mode := Conflict_Reject;
       Incremental_From_Archive  : Ada.Strings.Unbounded.Unbounded_String;
       Incremental_From_Manifest : Ada.Strings.Unbounded.Unbounded_String;

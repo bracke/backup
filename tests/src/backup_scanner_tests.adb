@@ -572,6 +572,48 @@ begin
 
    Cleanup_Root;
    Ensure_Directory (Root);
+   Ensure_Directory (Root & "/tree");
+   Ensure_Directory (Root & "/tree/cache");
+   Write_File (Root & "/tree/.gitignore", "!b.log" & ASCII.LF);
+   Write_File (Root & "/tree/a.txt", "a");
+   Write_File (Root & "/tree/b.log", "b");
+   Write_File (Root & "/tree/keep.log", "k");
+   Write_File (Root & "/tree/cache/c.txt", "c");
+   declare
+      Config : Backup.CLI.Configuration := Base_Config;
+      Report : Backup.Scanner.Scan_Report;
+      Names  : Unbounded_String;
+
+      procedure Check_Refused (Pattern : String) is
+      begin
+         Config.Exclude_Patterns.Clear;
+         Config.Exclude_Patterns.Append (Pattern);
+         Check (Backup.Scanner.Scan (Config, Report, Diagnostic) = Backup.Scanner.Scan_Ignore_File_Error
+                and then Index (Diagnostic, Pattern) > 0,
+                "exclude pattern is refused and named: " & Pattern);
+      end Check_Refused;
+   begin
+      Config.Output_Path := To_Unbounded_String (Root & "/outside.zip");
+      Config.Input_Paths.Append (Root & "/tree");
+      Config.Exclude_Patterns.Append ("*.log");
+      Config.Exclude_Patterns.Append ("!keep.log");
+      Config.Exclude_Patterns.Append ("cache/");
+      Config.Exclude_Patterns.Append (".gitignore");
+      Status := Backup.Scanner.Scan (Config, Report, Diagnostic);
+      Check (Status = Backup.Scanner.Scan_Ok, "scan with excludes succeeds: " & To_String (Diagnostic));
+      for Item of Report.Entries loop
+         Append (Names, Ada.Directories.Simple_Name (Backup.Paths.To_String (Item.Archive_Path)) & ";");
+      end loop;
+      Check (Names = "a.txt;keep.log;",
+             "excludes win over .gitignore and the last one counts: " & To_String (Names));
+      Check ((for some Item of Report.Ignored_Diagnostics => Item.Matching_Ignore_File = "--exclude"),
+             "the report names the option");
+      Check_Refused ("#note");
+      Check_Refused ("!");
+   end;
+
+   Cleanup_Root;
+   Ensure_Directory (Root);
    Ensure_Directory (Root & "/root_ignore");
    Write_File (Root & "/root_rules.txt", "root_ignore/drop.txt" & ASCII.LF);
    Write_File (Root & "/root_ignore/drop.txt", "drop");

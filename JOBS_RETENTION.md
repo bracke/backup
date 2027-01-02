@@ -35,6 +35,7 @@ Repeated keys are only allowed for:
 - `source=PATH`
 - `input=PATH` as an alias for `source=PATH`
 - `ignore=PATH`
+- `exclude=PATTERN`
 
 All other keys are scalar and may appear at most once.
 
@@ -52,6 +53,7 @@ format=backup-job-v1
 | `name` | no | text | Name shown in execution reports. |
 | `source` / `input` | yes, repeated | filesystem path | Source input path. Duplicate normalized sources are rejected. |
 | `ignore` | no, repeated | existing ordinary file | Ignore-rule file. Repeated entries preserve order. |
+| `exclude` | no, repeated | ignore pattern, without quotes | One ignore rule, as with [`--exclude`](README.md#ignore-rules). Wins over ignore files. |
 | `output` | yes | archive path | Base destination archive path. Must not also be an input path. |
 | `output_naming` | no | `exact`, `sequence` | Destination naming policy. Default is `exact`. |
 | `archive_naming` | no | `exact`, `sequence` | Compatibility alias for `output_naming`. |

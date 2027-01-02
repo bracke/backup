@@ -105,6 +105,8 @@ begin
       "remote_proton_drive_native_session_file=/private/session" & ASCII.LF &
       "source=" & Root & "/src" & ASCII.LF &
       "ignore=" & Root & "/.backupignore" & ASCII.LF &
+      "exclude=*.tmp" & ASCII.LF &
+      "exclude=cache/" & ASCII.LF &
       "output=" & Root & "/nightly.zip" & ASCII.LF &
       "output_naming=sequence" & ASCII.LF &
       "compression=deflate" & ASCII.LF &
@@ -128,6 +130,7 @@ begin
           "native Proton session setting parsed");
    Check (Job.Inputs.Length = 1, "job source parsed");
    Check (Job.Ignore_Files.Length = 1, "job ignore parsed");
+   Check (Job.Exclude_Patterns.Length = 2, "job excludes parsed");
    Check (Job.Compression = Backup.CLI.Compression_Deflate,
           "job compression parsed");
    Check (Job.Manifest, "job manifest parsed");

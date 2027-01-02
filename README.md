@@ -84,6 +84,22 @@ for leading `#`/`!`, spaces, `?`, `[`, and `]`. Backslashes that do not form
 one of those escapes are treated as host path separators, so `obj\*.o`
 continues to normalize to `obj/*.o`.
 
+`--exclude PATTERN` adds one rule with the same syntax without a file. Repeat it
+for more rules:
+
+```sh
+backup --exclude '*.tmp' --exclude /data/cache/ ARCHIVE.zip data
+```
+
+- Quote patterns so that the shell does not expand them.
+- Patterns match paths as they appear in the archive, including the input
+  directory's name and any `--prefix`. A pattern without `/` matches at any depth.
+- Excludes win over `--ignore` and `.gitignore` rules. Among themselves, the last
+  match counts, so `--exclude '*.log' --exclude '!keep.log'` keeps `keep.log`.
+- An invalid pattern stops the backup.
+- With `--extract`, `--exclude` takes a path instead. See
+  [Restore and Listing](#restore-and-listing).
+
 ## Incremental Backups
 
 `--incremental-from ARCHIVE` compares the inputs with an earlier archive. By
@@ -293,7 +309,7 @@ Job options:
 - `--job FILE` is an alias for `--run-job FILE`.
 - `--retention-policy POLICY` overrides the job retention policy for one run.
 
-Job files support repeated `source=`/`input=` and `ignore=` keys plus scalar
+Job files support repeated `source=`/`input=`, `ignore=` and `exclude=` keys plus scalar
 settings for `output=`, `output_naming=`, `compression=`, `symlinks=`, `dedup=`,
 `manifest=`, `deterministic=`, size limits, incremental sources, encryption,
 post-backup verification, retention, remote upload/sync, catalog indexing, and

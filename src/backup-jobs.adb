@@ -431,6 +431,7 @@ package body Backup.Jobs is
          Output_Naming => Archive_Name_Exact,
          Inputs      => Backup.CLI.String_Vectors.Empty_Vector,
          Ignore_Files => Backup.CLI.String_Vectors.Empty_Vector,
+         Exclude_Patterns => Backup.CLI.String_Vectors.Empty_Vector,
          Prefix      => Null_Unbounded_String,
          Compression => Backup.CLI.Compression_Auto,
          Symlinks    => Backup.CLI.Symlinks_Skip,
@@ -553,6 +554,13 @@ package body Backup.Jobs is
          Job.Inputs.Append (Value);
       elsif Key = "ignore" then
          Job.Ignore_Files.Append (Value);
+      elsif Key = "exclude" then
+         if Value'Length = 0 then
+            Diagnostic := To_Unbounded_String
+              ("line" & Positive'Image (Line) & ": exclude must not be empty");
+            return False;
+         end if;
+         Job.Exclude_Patterns.Append (Value);
       elsif Key = "prefix" then
          if Backup.Paths.Validate_Prefix (Value) /= Backup.Paths.Valid then
             Diagnostic := To_Unbounded_String
@@ -1417,6 +1425,7 @@ package body Backup.Jobs is
          Output_Dir     => Null_Unbounded_String,
          Restore_Only   => Backup.CLI.String_Vectors.Empty_Vector,
          Restore_Exclude => Backup.CLI.String_Vectors.Empty_Vector,
+         Exclude_Patterns => Job.Exclude_Patterns,
          Restore_Conflict => Backup.CLI.Conflict_Reject,
          Incremental_From_Archive  => Job.Incremental_From_Archive,
          Incremental_From_Manifest => Job.Incremental_From_Manifest,
@@ -2307,6 +2316,7 @@ package body Backup.Jobs is
          Verify_Config.Dry_Run := False;
          Verify_Config.Input_Paths.Clear;
          Verify_Config.Ignore_Files.Clear;
+         Verify_Config.Exclude_Patterns.Clear;
          Verify_Config.Prefix := Null_Unbounded_String;
          Verify_Config.Compression_Set := False;
          Verify_Config.Symlinks_Set := False;

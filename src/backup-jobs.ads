@@ -67,6 +67,7 @@ package Backup.Jobs is
       Output_Naming : Archive_Naming_Policy := Archive_Name_Exact;
       Inputs      : Backup.CLI.String_Vectors.Vector;
       Ignore_Files : Backup.CLI.String_Vectors.Vector;
+      Exclude_Patterns : Backup.CLI.String_Vectors.Vector;
       Prefix      : Ada.Strings.Unbounded.Unbounded_String;
       Compression : Backup.CLI.Compression_Mode := Backup.CLI.Compression_Auto;
       Symlinks    : Backup.CLI.Symlink_Mode := Backup.CLI.Symlinks_Skip;

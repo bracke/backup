@@ -2191,6 +2191,7 @@ package body Backup.CLI is
                  Output_Dir     => Null_Unbounded_String,
                  Restore_Only   => String_Vectors.Empty_Vector,
                  Restore_Exclude => String_Vectors.Empty_Vector,
+                 Exclude_Patterns => String_Vectors.Empty_Vector,
                  Restore_Conflict => Conflict_Reject,
                  Incremental_From_Archive  => Null_Unbounded_String,
                  Incremental_From_Manifest => Null_Unbounded_String,
@@ -2535,18 +2536,20 @@ package body Backup.CLI is
                end if;
                if Length (Value) = 0 then
                   Diagnostic := To_Unbounded_String
-                    ("--exclude requires an archive path");
+                    ("--exclude requires a path or pattern");
                   return False;
                end if;
                Config.Restore_Exclude.Append (Normalize_Path (To_String (Value)));
+               Config.Exclude_Patterns.Append (To_String (Value));
             elsif Starts_With (Arg, "--exclude=") then
                if Arg'Length = 10 then
                   Diagnostic := To_Unbounded_String
-                    ("--exclude requires an archive path");
+                    ("--exclude requires a path or pattern");
                   return False;
                end if;
                Config.Restore_Exclude.Append
                  (Normalize_Path (Arg (Arg'First + 10 .. Arg'Last)));
+               Config.Exclude_Patterns.Append (Arg (Arg'First + 10 .. Arg'Last));
             elsif Arg = "--overwrite" then
                if not Backup.CLI_Syntax.Restore_Conflict_Can_Be_Set
                  (Config.Restore_Conflict /= Conflict_Reject)

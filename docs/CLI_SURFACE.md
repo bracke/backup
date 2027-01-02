@@ -98,7 +98,7 @@ See [Proton Drive operations](PROTON_OPERATIONS.md) for worked examples, option 
 | `--extract` | `file` |  | Extract archive |
 | `--output-dir` | `file` |  | Restore output directory |
 | `--only` | `text` |  | Restore only path |
-| `--exclude` | `text` |  | Exclude restore path |
+| `--exclude` | `text` |  | Exclude a path, or ignore pattern when creating |
 | `--skip-existing` | `none` |  | Leave existing files |
 | `--overwrite` | `none` |  | Overwrite existing regular files |
 | `--rename-existing` | `none` |  | Rename existing files |

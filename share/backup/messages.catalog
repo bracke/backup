@@ -8,7 +8,7 @@ en.help.extract =   backup --extract ARCHIVE.zip --output-dir DIR [restore optio
 en.help.job =   backup --run-job FILE or --create-job FILE
 en.help.common = common options:
 en.help.common.line1 =   --manifest --deterministic --compression=auto/store/deflate/bzip2/lzma/zstd
-en.help.common.line2 =   --ignore FILE --prefix PATH --max-file-size N --max-total-size N
+en.help.common.line2 =   --ignore FILE --exclude PATTERN --prefix PATH --max-file-size N --max-total-size N
 en.help.common.line3 =   --encrypt --password-file FILE or --password-env NAME or --password-prompt
 en.help.restore = restore options:
 en.help.restore.line1 =   --only PATH --exclude PATH --skip-existing --overwrite --rename-existing

@@ -24,7 +24,8 @@ is
    begin
       return Key = "source"
         or else Key = "input"
-        or else Key = "ignore";
+        or else Key = "ignore"
+        or else Key = "exclude";
    end Repeated_Key_Allowed;
 
    function Status_Text (Status : Backup.Jobs.Job_Status) return String is

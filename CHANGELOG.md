@@ -26,6 +26,8 @@ changes are in `git log`.
   or Windows Task Scheduler.
 - `--incremental-delta` stores only what changed since an earlier archive. Jobs
   choose the parent and start new chains themselves.
+- `--exclude PATTERN`, and `exclude=` in jobs, leaves files out of a new archive.
+  Until now `--exclude` was accepted there but had no effect.
 - `--dedup` stores files with equal content once. Deltas also reuse content that a
   parent archive holds under another name.
 - Hard links are restored as hard links, and blocks of zeros as holes.

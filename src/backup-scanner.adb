@@ -27,6 +27,8 @@ package body Backup.Scanner is
    type Scoped_Rule is record
       Base_Path : Unbounded_String;
       Rule      : Backup.Ignore.Rule;
+      --  Given with --exclude: no ignore file overrides it.
+      Final     : Boolean := False;
    end record;
 
    package Scoped_Rule_Vectors is new Ada.Containers.Indefinite_Vectors
@@ -296,7 +298,7 @@ package body Backup.Scanner is
    begin
       for Item of Rules loop
          Scoped.Append
-           (Scoped_Rule'(Base_Path => To_Unbounded_String (Base_Path), Rule => Item));
+           (Scoped_Rule'(Base_Path => To_Unbounded_String (Base_Path), Rule => Item, Final => False));
       end loop;
    end Append_Rules;
 
@@ -334,6 +336,39 @@ package body Backup.Scanner is
       return Scan_Ok;
    end Load_Ignore_File;
 
+   function Load_Excludes
+     (Patterns   : Backup.CLI.String_Vectors.Vector;
+      Rules      : in out Scoped_Rule_Vectors.Vector;
+      Diagnostic : out Unbounded_String)
+      return Scan_Status
+   is
+      Parsed      : Backup.Ignore.Rule_Vectors.Vector;
+      Diagnostics : Backup.Ignore.Diagnostic_Vectors.Vector;
+   begin
+      for Position in Patterns.First_Index .. Patterns.Last_Index loop
+         Parsed.Clear;
+         if Backup.Ignore.Parse_Line
+             ("--exclude", Position, Patterns.Element (Position), Parsed, Diagnostics) /= Backup.Ignore.Parse_Ok
+         then
+            Diagnostic := To_Unbounded_String
+              ("invalid exclude pattern '" & Patterns.Element (Position) & "': " &
+               To_String (Diagnostics.First_Element.Message));
+            return Scan_Ignore_File_Error;
+         elsif Parsed.Length = 0 then
+            --  An ignore file would skip this line as a comment.
+            Diagnostic := To_Unbounded_String
+              ("exclude pattern '" & Patterns.Element (Position) &
+               "' is a comment; write \# for a name that starts with #");
+            return Scan_Ignore_File_Error;
+         end if;
+         for Item of Parsed loop
+            Rules.Append
+              (Scoped_Rule'(Base_Path => Null_Unbounded_String, Rule => Item, Final => True));
+         end loop;
+      end loop;
+      return Scan_Ok;
+   end Load_Excludes;
+
    function Evaluate_Ignored
      (Rules        : Scoped_Rule_Vectors.Vector;
       Archive_Path : String;
@@ -341,6 +376,7 @@ package body Backup.Scanner is
       return Backup.Ignore.Decision
    is
       Best : Backup.Ignore.Decision;
+      Best_Is_Final : Boolean := False;
       One  : Backup.Ignore.Rule_Vectors.Vector;
    begin
       for Item of Rules loop
@@ -356,8 +392,9 @@ package body Backup.Scanner is
          begin
             if Decision.Status /= Backup.Ignore.Match_Ok then
                return Decision;
-            elsif Decision.Has_Matching_Rule then
+            elsif Decision.Has_Matching_Rule and then (Item.Final or else not Best_Is_Final) then
                Best := Decision;
+               Best_Is_Final := Item.Final;
             end if;
          end;
       end loop;
@@ -796,6 +833,11 @@ package body Backup.Scanner is
             return Status;
          end if;
       end loop;
+
+      Status := Load_Excludes (Config.Exclude_Patterns, Root_Rules, Diagnostic);
+      if Status /= Scan_Ok then
+         return Status;
+      end if;
 
       for Input_Path of Config.Input_Paths loop
          if Output_Is_Inside_Input

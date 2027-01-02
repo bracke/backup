@@ -3,6 +3,9 @@ with GNAT.OS_Lib;
 package Backup_Tool_Support is
    function Env (Name : String; Default : String := "") return String;
    function Contains (Path : String; Pattern : String) return Boolean;
+   --  As Contains, for large binary files: reads in pieces, and raises when the file cannot be read.
+   function Binary_Contains (Path : String; Pattern : String) return Boolean
+   with Pre => Pattern /= "";
    function Same_File (Left, Right : String) return Boolean;
    function Tool_Path (Name : String) return String;
 

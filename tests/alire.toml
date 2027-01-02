@@ -79,5 +79,16 @@ httpclient = { path = "../../httpclient" }
 # Build dependencies in the development profile (-Og) too, not the default release (-O3).
 # -O3 does not fix a latent bug, it hides one, and it is a lot of optimisation for code we
 # are about to run a test suite over.
+# The libraries of the desktop programs.
+[[pins]]
+guikit = { path = "../../guikit" }
+a11y = { path = "../../a11ykit" }
+textrender = { path = "../../textrender" }
+humanize = { path = "../../humanize" }
+regexp = { path = "../../regexp" }
+markdownlib = { path = "../../markdownlib" }
+shaping = { path = "../../shaping" }
+messages = { path = "../../messages" }
+
 [build-profiles]
 "*" = "development"

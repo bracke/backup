@@ -18,6 +18,9 @@ with Project_Tools.Tree_Checks;
 --  those they last passed with (obj/gate-stamps); --fresh runs them anyway.
 procedure Check_All is
 
+   type String_List is array (Positive range <>) of Unbounded_String;
+   function "+" (Item : String) return Unbounded_String renames To_Unbounded_String;
+
    Root : constant String := Ada.Directories.Full_Name (".");
    Install_Prefix : constant String := "/tmp/backup-install-smoke";
    Package_Prefix : constant String := "/tmp/backup-package-smoke";
@@ -45,6 +48,12 @@ procedure Check_All is
           Ada.Strings.Unbounded.To_Unbounded_String (Root & "/alire.toml"),
           Ada.Strings.Unbounded.To_Unbounded_String (Root & "/tests/src"),
           Ada.Strings.Unbounded.To_Unbounded_String (Root & "/tests/alire.toml"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/tests/tests.gpr"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/backup_spark.gpr"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/share/backup"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../jsonlib/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../guikit/src"),
+          Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../project_tools/src"),
           Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../hostkit/src"),
           Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../zlib/src"),
           Ada.Strings.Unbounded.To_Unbounded_String (Root & "/../sshlib/src"),
@@ -175,6 +184,8 @@ begin
    Require_File ("share/examples/backup/example.conf");
    Require_File ("share/completions/_backup");
    Require_File ("src/backup_complete.adb");
+   Require_File ("src/backup_desktop.adb");
+   Require_File ("src/windows/backup_tray.adb");
    Require_File ("share/completions/backup.fish");
    Require_File ("share/completions/backup.ps1");
    Require_File ("share/man/man1/backup.1");
@@ -364,7 +375,7 @@ begin
    Require_Text ("backup.gpr", "BACKUP_TARGET_OS");
    Require_Text ("backup.gpr", "src/windows/");
    Require_Text ("backup.gpr", "src/unix/");
-   Require_Text ("backup.gpr", "for Main use (""backup-main.adb"", ""backup_complete.adb"")");
+   Require_Text ("backup.gpr", "for Main use (""backup-main.adb"", ""backup_complete.adb"", ""backup_desktop.adb""");
    Require_Text ("backup.gpr", "for Executable (""backup-main.adb"") use ""backup""");
    Require_Text ("src/backup-remote.adb", "SSH_Lib.File_Transfer.Resume_Upload_File");
    Require_Text ("REMOTE_TRANSPORT.md", "ssh_lib` byte-offset resume");
@@ -427,7 +438,12 @@ begin
    Require_Text ("alire.toml", "i18n = { path = ""../i18n"" }");
    Require_Text ("alire.toml", "project_tools = { path = ""../project_tools"" }");
 
-   Require_Text ("backup.gpr", "for Default_Switches (""Ada"") use ();");
+   --  OpenSSL belongs to the tests alone.
+   for Library of String_List'(+"-lssl", +"-lcrypto") loop
+      if Backup_Tool_Support.Contains (Root & "/backup.gpr", To_String (Library)) then
+         Backup_Tool_Support.Fail ("backup.gpr must not link OpenSSL");
+      end if;
+   end loop;
    Require_Text ("src/backup-remote.adb", "CryptoLib.Macs.HMAC_SHA256");
    Require_Text ("README.md", "does not link OpenSSL");
    Require_Text ("backup.gpr", "package Install");
@@ -1135,6 +1151,21 @@ begin
    Require_Absolute_File (Install_Prefix & "/share/doc/backup/LICENSE");
    Require_Absolute_File (Install_Prefix & "/share/doc/backup/CHANGELOG.md");
    Require_Absolute_File (Install_Prefix & "/bin/backup_complete");
+   Require_Absolute_File (Install_Prefix & "/bin/backup_desktop");
+   --  Only the desktop programs may need the graphics libraries, and none OpenSSL.
+   --  Finding GLFW where it belongs shows that the search works on programs.
+   if not Backup_Tool_Support.Binary_Contains (Install_Prefix & "/bin/backup_desktop", "libglfw") then
+      Backup_Tool_Support.Fail ("the search for libraries in the installed programs does not work");
+   end if;
+   for Program of String_List'(+"backup", +"backup_complete") loop
+      for Library of String_List'(+"libglfw", +"libvulkan", +"libssl", +"libcrypto") loop
+         if Backup_Tool_Support.Binary_Contains
+           (Install_Prefix & "/bin/" & To_String (Program), To_String (Library))
+         then
+            Backup_Tool_Support.Fail (To_String (Program) & " must start without " & To_String (Library));
+         end if;
+      end loop;
+   end loop;
    Require_Absolute_File (Install_Prefix & "/share/completions/backup.fish");
    Require_Absolute_File (Install_Prefix & "/share/completions/backup.ps1");
    Require_Absolute_File (Install_Prefix & "/share/completions/_backup");
@@ -1207,6 +1238,8 @@ begin
 
    Step ("tests build", Root & "/tests", Alr, [new String'("build")]);
    Step ("active tests", Root & "/tests", "./bin/tests", [], Stamp => "tests");
+   Step
+     ("desktop tests", Root, "tests/bin/backup_desktop_tests", [new String'(Root & "/bin/backup")]);
    Step
      ("HTTP remote live tests", Root & "/tests",
       "./bin/backup_http_remote_live_tests", []);

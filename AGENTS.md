@@ -51,6 +51,18 @@ when using it. Report which checks ran and any skipped coverage.
 When GNAT/GPRBuild/GNATprove are unavailable through Alire, state that clearly
 and run the static checks the environment supports.
 
+`backup_desktop` and, on Windows, `backup_tray` control the Proton sync. They
+use `guikit`, which needs Vulkan and GLFW. Keep `backup` and `backup_complete`
+free of these libraries at run time; `check_all` checks this. After changes to
+the desktop programs or the sync commands they run, build the tests and run:
+
+```sh
+tests/bin/backup_desktop_tests bin/backup
+bin/backup_desktop --program bin/backup --smoke PRIVATE_STATE_DIR
+```
+
+`--smoke` draws the window once and needs a display.
+
 ## Proton Drive
 
 Keep experimental native access usable without the Proton Drive CLI.

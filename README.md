@@ -29,9 +29,19 @@ different GNAT installation.
 alr build
 ```
 
-The executable is written to `bin/backup`.
+The executables are written to `bin`: `backup`, `backup_complete` for shell
+completion, and the sync window `backup_desktop`. On Windows the build also makes
+the notification area icon `backup_tray`. Both are described in the
+[Proton Drive guide](docs/PROTON_DRIVE.md#desktop-controls).
 
-`backup` depends on the sibling `zlib`, `cryptolib`, `jsonlib`, `ssh_lib`, `httpclient`, `terminal_styles`, and `i18n` crates.
+The build needs Vulkan and GLFW for the window. On Debian and Ubuntu run
+`sudo apt install libvulkan-dev libglfw3-dev libxcursor-dev libxxf86vm-dev libxrandr-dev libxinerama-dev libxi-dev`.
+On macOS run `brew install vulkan-headers vulkan-loader molten-vk glfw`. On
+Windows install the MSYS2 packages `mingw-w64-x86_64-vulkan-loader` and
+`mingw-w64-ucrt-x86_64-glfw`. `backup` and `backup_complete` do not need these
+libraries to run.
+
+`backup` depends on the sibling `guikit`, `zlib`, `cryptolib`, `jsonlib`, `ssh_lib`, `httpclient`, `terminal_styles`, and `i18n` crates.
 The ZIP container layout, local headers, central directory records, and ZIP data
 descriptors remain in `backup`; raw Deflate payload writing, size calculation,
 and CRC32 helpers are provided by zlib. Proton Drive metadata hashing/MAC helpers are provided by cryptolib. SSH remote-name parsing is provided by

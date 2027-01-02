@@ -21,7 +21,8 @@ tools/bin/check_all
 The checker requires:
 
 - the Windows platform source-selection check compiles with `BACKUP_TARGET_OS=windows`
-- root `alr build` succeeds and produces `bin/backup`
+- root `alr build` succeeds and produces `bin/backup`, which must not need the graphics libraries of `bin/backup_desktop`
+- `tests/bin/backup_desktop_tests` passes; drawing the window is a step of the Linux job in CI
 - `alr exec -- gprinstall -p -P backup.gpr --prefix=/tmp/backup-install-smoke` succeeds
 - the installed `backup --version` executable runs from the temporary install prefix
 - installed project/source artifacts exist under `bin`, `include/backup`, and `share/gpr`

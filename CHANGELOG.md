@@ -29,6 +29,8 @@ changes are in `git log`.
 - `--dedup` stores files with equal content once. Deltas also reuse content that a
   parent archive holds under another name.
 - Hard links are restored as hard links, and blocks of zeros as holes.
+- `backup_desktop`, a window for Proton Drive sync, and `backup_tray`, a Windows
+  notification area icon. They replace the Python and PowerShell examples.
 - Completion for Bash, Fish, Zsh and PowerShell, and a man page.
 - Installed copies and release packages include the licence and this changelog in
   `share/doc/backup`.
@@ -49,3 +51,13 @@ changes are in `git log`.
 - Errors are shown in full from every folder, not only from the source tree.
 - AES-encrypted ZIP archives made by 7-Zip can be verified and extracted.
 - LZMA entries no longer claim an end marker that they do not have.
+- Temporary files with unencrypted content can be read only by their owner, while
+  encrypted archives are made, verified, restored, cataloged or used as a parent.
+- A private file is not readable by others while it is being restored.
+- Compressing a member never overwrites a file that is beside the archive.
+- `interval-hours:24` can be scheduled on Linux, and long intervals also run on a
+  Mac that is often switched off. `--job-schedule` accepts `--json-errors`.
+- Proton Drive sync on Windows also runs on battery power.
+- A crash while saving a Proton session or sync state no longer blocks later saves.
+- Extra data after a Deflate stream is always rejected.
+- Bash completes values after `--option=`.

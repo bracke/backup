@@ -1,3 +1,4 @@
+with Ada.Strings.Unbounded;
 with Ada.Command_Line;
 with Ada.Directories;
 with Ada.Environment_Variables;
@@ -23,6 +24,35 @@ package body Backup_Tool_Support is
       when others =>
          return False;
    end Contains;
+
+   function Binary_Contains (Path : String; Pattern : String) return Boolean is
+      package SIO renames Ada.Streams.Stream_IO;
+      use type Ada.Streams.Stream_Element_Offset;
+      File   : SIO.File_Type;
+      Buffer : Ada.Streams.Stream_Element_Array (1 .. 65_536);
+      Last   : Ada.Streams.Stream_Element_Offset;
+      Tail   : Ada.Strings.Unbounded.Unbounded_String;
+      Found  : Boolean := False;
+   begin
+      SIO.Open (File, SIO.In_File, Path, Form => "shared=no");
+      while not Found and then not SIO.End_Of_File (File) loop
+         SIO.Read (File, Buffer, Last);
+         declare
+            Piece : String (1 .. Natural (Last));
+         begin
+            for I in Piece'Range loop
+               Piece (I) := Character'Val (Buffer (Ada.Streams.Stream_Element_Offset (I)));
+            end loop;
+            --  The end of the piece before, since a match may span two.
+            Ada.Strings.Unbounded.Append (Tail, Piece);
+            Found := Ada.Strings.Unbounded.Index (Tail, Pattern) > 0;
+            Tail := Ada.Strings.Unbounded.Tail
+              (Tail, Natural'Min (Pattern'Length - 1, Ada.Strings.Unbounded.Length (Tail)));
+         end;
+      end loop;
+      SIO.Close (File);
+      return Found;
+   end Binary_Contains;
 
    function Same_File (Left, Right : String) return Boolean is
    begin

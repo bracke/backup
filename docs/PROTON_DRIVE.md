@@ -126,33 +126,30 @@ You can also use `backup --sync-pause STATE_DIR` and `backup --sync-resume STATE
 
 On macOS, setup installs and loads `~/Library/LaunchAgents/local.backup.proton-sync.plist`. Loading the agent starts sync. On Windows, set the credential variables for the user account before setup. Setup registers the interactive logon task `Backup Proton Sync`. Run `--sync-service start` to launch it immediately. Use `preview-macos` or `preview-windows` to inspect the generated configuration. Windows preview reads USERDOMAIN and USERNAME. No platform setup overwrites an existing configuration file.
 
-For manual macOS installation, adapt the paths and keyring account in the [launch agent](../share/examples/backup/proton-sync.plist) and place it in `~/Library/LaunchAgents` before your next login. For Windows, set the keyring account or both credential paths as user environment variables, create the private state directory and review the [scheduled task example](../share/examples/backup/proton-sync.ps1) before running it once as the session owner. Both examples start two-way sync at login. Test the command manually first.
+For manual macOS installation, adapt the paths and keyring account in the [launch agent](../share/examples/backup/proton-sync.plist) and place it in `~/Library/LaunchAgents` before your next login. The example starts two-way sync at login. Test the command manually first. On Windows use `backup --sync-service setup`, which registers the scheduled task.
 
 ### Desktop controls
 
 These optional controllers display the last recorded result and let you pause or resume an existing watcher. Use the same state directory as the watcher. Exiting a controller leaves sync running. The last result alone cannot confirm that a watcher is still running.
 
-On Linux, the [GTK dashboard](../share/examples/backup/proton-desktop.py) requires Python 3, PyGObject and GTK 3. The tray menu also needs the Ayatana AppIndicator 3 bindings and a compatible desktop panel. Without them the window still works. Run this from the source directory.
+`backup_desktop` is a sync window and `backup_tray` a Windows notification area icon. `alr build` makes them together with `backup`, and the install target installs them beside it. Only the window needs Vulkan and GLFW to run. `backup` itself starts without them. See the [build requirements](../README.md#build).
 
 ```sh
-/usr/bin/python3 share/examples/backup/proton-desktop.py --program "$PWD/bin/backup" "$HOME/.local/state/backup-sync"
-```
-
-On macOS and Windows the same script opens a settings window using Python 3 with Tk. Run it separately from the menu-bar or tray controller. Linux users can select this window with `--tk`. On Windows use a private state folder with access restricted to your account. The settings file inherits the folder's permissions.
-
-```sh
-python3 share/examples/backup/proton-desktop.py --program "$PWD/bin/backup" "$HOME/.local/state/backup-sync"
+alr build
+bin/backup_desktop --program bin/backup "$HOME/.local/state/backup-sync"
 ```
 
 ```powershell
-py -3 .\share\examples\backup\proton-desktop.py --program "C:\Tools\backup.exe" "$env:LOCALAPPDATA\backup\sync-state"
+.\bin\backup_desktop.exe --program "C:\Tools\backup.exe" "$env:LOCALAPPDATA\backup\sync-state"
 ```
 
-Both windows configure single sync runs. Select an existing encrypted session, a local directory, a folder relative to My Files and optionally an ignore file. Choose a direction and conflict policy. Configure the keyring or both credential files in the launch environment. **Save settings** stores paths and options in `sync-desktop.json` in the private state directory. It leaves the background service configuration unchanged.
+Without `--program` the window runs the `backup` on PATH. The state folder must exist and be private to your account. On Windows choose a folder with access restricted to your account. Use Tab and the arrow keys to move between the controls, or the mouse. Escape leaves a question or file list and then the window.
+
+The window configures single sync runs. Select an existing encrypted session, a local directory, a folder relative to My Files and optionally an ignore file. Choose a direction and conflict policy. Configure the keyring or both credential files in the environment that starts the window. **Save settings** stores paths and options in `sync-desktop.json` in the private state directory. It leaves the background service configuration unchanged.
 
 For persistent setup, choose **Preview service** and review the generated systemd unit, launch agent or scheduled task. **Install service** checks the preview again and asks for confirmation. The service checks every five minutes and uses the paths, direction, ignore file, options and conflict policy shown in the window. Select **Queue offline** to enable queueing. Before allowing deletion propagation, check that the source folder will be mounted when the service starts. Service setup refuses unsupported options and existing configurations. macOS starts syncing on installation. On Linux and Windows run `backup --sync-service start` to start immediately.
 
-Choose **Preview** to check both sides. A successful preview enables **Sync once** until an option changes. The confirmation runs the comparison again. Check the local mount before enabling deletion propagation. Leave the dashboard open until the run finishes. Avoid running a second watcher against the same state directory.
+Choose **Preview** to check both sides. A successful preview enables **Sync once** until an option changes. The confirmation runs the comparison again. Check the local mount before enabling deletion propagation. The window stays open until the run finishes. Avoid running a second watcher against the same state directory.
 
 On macOS, compile the [menu-bar controller](../share/examples/backup/proton-menu.swift) with the Swift compiler and run it in the interactive desktop session.
 
@@ -161,13 +158,13 @@ swiftc share/examples/backup/proton-menu.swift -o proton-menu
 ./proton-menu "$PWD/bin/backup" "$HOME/.local/state/backup-sync"
 ```
 
-For a Windows notification area icon, run the optional [tray controller](../share/examples/backup/proton-tray.ps1) in the interactive desktop session. Pass the same private state directory as the watcher.
+For a Windows notification area icon, run `backup_tray.exe`. Pass the same private state directory as the watcher.
 
 ```powershell
-powershell.exe -STA -NoProfile -File .\proton-tray.ps1 -Program "C:\Tools\backup.exe" -State "$env:LOCALAPPDATA\backup\sync-state"
+.\bin\backup_tray.exe --program "C:\Tools\backup.exe" "$env:LOCALAPPDATA\backup\sync-state"
 ```
 
-Double-click the icon for the last recorded result. Right-click to pause, resume or exit the controller. Closing the controller leaves the watcher running. The controller checks status every 15 seconds and issues its own notifications. Use `-Quiet` to suppress them. The last result does not indicate whether the scheduled task is still running.
+Double-click the icon for the last recorded result. Right-click to pause, resume or exit the controller. Closing the controller leaves the watcher running. The controller checks status every 15 seconds and issues its own notifications. Use `--quiet` to suppress them. The last result does not indicate whether the scheduled task is still running.
 
 ### Container deployment on Linux
 

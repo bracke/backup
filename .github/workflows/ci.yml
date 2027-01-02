@@ -46,6 +46,10 @@ jobs:
           sudo apt-get install -y fish zsh libsodium-dev
           # The independent local TLS-server test fixture links -lssl -lcrypto.
           sudo apt-get install -y libssl-dev
+          # backup_desktop: Vulkan, and the X11 libraries that openglada_glfw links.
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev libglfw3-dev mesa-vulkan-drivers xvfb fonts-dejavu-core \
+            libxcursor-dev libxxf86vm-dev libxrandr-dev libxinerama-dev libxi-dev
           command -v pwsh || sudo snap install powershell --classic
           pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion'
       - name: Build backup
@@ -108,6 +112,11 @@ jobs:
           BACKUP_PCLOUD_COMPAT_REGION: ${{ secrets.BACKUP_PCLOUD_COMPAT_REGION }}
           BACKUP_PCLOUD_COMPAT_STRICT: ${{ vars.BACKUP_PCLOUD_COMPAT_STRICT }}
         run: tools/bin/check_all
+      - name: Draw the desktop window (software Vulkan)
+        working-directory: backup
+        run: |
+          state="$(mktemp -d)"
+          xvfb-run -a bin/backup_desktop --program bin/backup --smoke "$state"
       - name: Proton endurance and multipart restore under a 768 MiB address space limit
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         working-directory: backup
@@ -187,7 +196,7 @@ jobs:
           alr --non-interactive build
           ./bin/catalog_check.exe ../../../backup/share/backup/messages.catalog --verbatim=backup
 
-      - name: Install OpenSSL (Windows)
+      - name: Install OpenSSL and the libraries of the desktop window (Windows)
         shell: bash
         run: |
           # The independent local TLS-server test fixture links -lssl -lcrypto.
@@ -199,7 +208,9 @@ jobs:
           pacman-key --init || true
           pacman-key --populate msys2 || true
 
-          sync() { pacman -Sy --noconfirm --needed --disable-download-timeout "$@" mingw-w64-x86_64-openssl; }
+          # MSYS2 has glfw only for UCRT64. It is linked through its DLL.
+          packages="mingw-w64-x86_64-openssl mingw-w64-x86_64-vulkan-loader mingw-w64-ucrt-x86_64-glfw"
+          sync() { pacman -Sy --noconfirm --needed --disable-download-timeout "$@" $packages; }
           synced=""
           for attempt in 1 2 3; do
             if sync; then synced=yes; break; fi
@@ -217,7 +228,8 @@ jobs:
           # CPATH for the C bridge headers, LIBRARY_PATH for the link, PATH for the DLLs the
           # test binary loads at startup.
           echo "CPATH=C:/msys64/mingw64/include" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=C:/msys64/mingw64/lib" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=C:/msys64/mingw64/lib;C:/msys64/ucrt64/lib" >> "$GITHUB_ENV"
+          echo "C:\\msys64\\ucrt64\\bin" >> "$GITHUB_PATH"
           echo "C:\\msys64\\mingw64\\bin" >> "$GITHUB_PATH"
       - name: Build backup on Windows
         working-directory: backup
@@ -231,6 +243,9 @@ jobs:
       - name: Run HTTP remote live tests on Windows
         working-directory: backup/tests
         run: .\bin\backup_http_remote_live_tests.exe
+      - name: Run desktop tests on Windows
+        working-directory: backup
+        run: .\tests\bin\backup_desktop_tests.exe bin\backup.exe
       - name: Proton recovery on Windows
         working-directory: backup
         run: .\tests\bin\backup_proton_recovery_tests.exe
@@ -273,6 +288,11 @@ jobs:
         shell: bash
         run: alr settings --global --set solver.timeout 600
 
+      - name: Install the libraries of the desktop window (macOS)
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install vulkan-headers vulkan-loader molten-vk glfw
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
       - name: Build backup on macOS
         working-directory: backup
         run: alr build
@@ -285,6 +305,9 @@ jobs:
       - name: Run HTTP remote live tests on macOS
         working-directory: backup/tests
         run: ./bin/backup_http_remote_live_tests
+      - name: Run desktop tests on macOS
+        working-directory: backup
+        run: ./tests/bin/backup_desktop_tests bin/backup
       - name: Proton recovery on macOS
         working-directory: backup
         run: ./tests/bin/backup_proton_recovery_tests

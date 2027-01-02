@@ -10,7 +10,7 @@ licenses = "MIT OR Apache-2.0 WITH LLVM-exception"
 website = "https://github.com/bracke/backup"
 tags = ["backup"]
 
-executables = ["backup", "backup_complete"]
+executables = ["backup", "backup_complete", "backup_desktop"]
 
 [[depends-on]]
 gnat_native = "=15.2.1"
@@ -44,6 +44,28 @@ hostkit = "*"
 
 [[depends-on]]
 jsonlib = "*"
+
+# The desktop programs: guikit draws their window through Vulkan and GLFW.
+[[depends-on]]
+guikit = "*"
+
+[[depends-on]]
+a11y = "*"
+
+[[depends-on]]
+df_vulkan = "~0.1.0"
+
+[[depends-on]]
+openglada_glfw = "~0.9.0"
+
+[[pins]]
+guikit = { path = "../guikit" }
+a11y = { path = "../a11ykit" }
+textrender = { path = "../textrender" }
+humanize = { path = "../humanize" }
+regexp = { path = "../regexp" }
+markdownlib = { path = "../markdownlib" }
+shaping = { path = "../shaping" }
 
 [[pins]]
 hostkit = { path = "../hostkit" }

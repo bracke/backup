@@ -10,6 +10,10 @@ alr build
 
 The active runner covers 16 general application suites, including catalog, compression, encryption, incremental planning, manifest generation, remote synchronization, restore, scanner, verify, workflow, ZIP, path, CLI, ignore-rule, and job-retention coverage.
 
+From the root, `tests/bin/backup_desktop_tests bin/backup` tests the desktop programs
+without a display. `bin/backup_desktop --program bin/backup --smoke PRIVATE_STATE_DIR`
+draws the window once.
+
 The aggregate release command is:
 
 ```sh

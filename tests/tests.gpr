@@ -11,7 +11,8 @@ project Tests is
    for Create_Missing_Dirs use "True";
    for Exec_Dir use "bin";
    for Main use ("tests.adb", "backup_http_remote_live_tests.adb", "backup_proton_cli_tests.adb",
-                 "backup_proton_native_tests.adb", "backup_proton_recovery_tests.adb", "backup_proton_live_tests.adb");
+                 "backup_proton_native_tests.adb", "backup_proton_recovery_tests.adb", "backup_proton_live_tests.adb",
+                 "backup_desktop_tests.adb");
 
    package Compiler is
       for Default_Switches ("Ada") use
@@ -38,7 +39,14 @@ project Tests is
    --  fixture that runs a local TLS *server* for the client to talk to, and
    --  running one built from an independent implementation is the point.
    package Linker is
-      for Default_Switches ("Ada") use ("-lssl", "-lcrypto");
+      case Target_OS is
+         when "windows" =>
+            for Default_Switches ("Ada") use ("-lssl", "-lcrypto");
+         when "macos" =>
+            for Default_Switches ("Ada") use ("-Wl,-dead_strip_dylibs", "-lssl", "-lcrypto");
+         when others =>
+            for Default_Switches ("Ada") use ("-Wl,--as-needed", "-lssl", "-lcrypto");
+      end case;
    end Linker;
 
    package Install is

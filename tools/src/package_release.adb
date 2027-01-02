@@ -113,6 +113,7 @@ begin
    Backup_Tool_Support.Require_File (Stage & "/share/doc/backup/LICENSE");
    Backup_Tool_Support.Require_File (Stage & "/share/doc/backup/CHANGELOG.md");
    Backup_Tool_Support.Require_File (Stage & "/bin/backup_complete");
+   Backup_Tool_Support.Require_File (Stage & "/bin/backup_desktop");
    Backup_Tool_Support.Require_Contains
         (Stage & "/share/completions/backup.fish",
          "complete -c backup",

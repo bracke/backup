@@ -5,6 +5,7 @@ with Ada.Directories;
 with Ada.Strings.Fixed;
 with Ada.Text_IO;
 
+with Backup.Deltas;
 with Backup.Paths;
 with Backup.Remote;
 with Backup.Catalog_Syntax;
@@ -974,6 +975,7 @@ package body Backup.Catalog is
          end if;
       end if;
 
+      Backup.Deltas.Append_Copies (Verification_Path, Verify_Report.Entries);
       Archive_Item.Has_Manifest := Verify_Report.Has_Manifest;
       Archive_Item.Manifest_Trusted := Verify_Report.Manifest_OK;
       Catalog.Archives.Append (Archive_Item);

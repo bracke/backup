@@ -1,6 +1,9 @@
 with Ada.Containers;
+with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Directories;
 with Hostkit.Fs;
+with Hostkit.Metadata;
+with Hostkit.Metadata_Copy;
 with GNAT.OS_Lib;
 
 with Backup.Ignore;
@@ -15,6 +18,7 @@ package body Backup.Scanner is
    use type Backup.Ignore.Parse_Status;
    use type Backup.Paths.Validation_Status;
    use type Ada.Directories.File_Kind;
+   use type Interfaces.Unsigned_64;
 
    package String_Vectors is new Ada.Containers.Indefinite_Vectors
      (Index_Type   => Positive,
@@ -35,6 +39,10 @@ package body Backup.Scanner is
 
    package Root_Vectors is new Ada.Containers.Indefinite_Vectors
      (Index_Type   => Positive,
+      Element_Type => String);
+
+   package Name_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type     => String,
       Element_Type => String);
 
    function Contains_Path
@@ -448,7 +456,8 @@ package body Backup.Scanner is
           Has_Prepared_Payload  => False,
           Prepared_Payload_Path => Null_Unbounded_String,
           Prepared_Compressed_Size => 0,
-          Link_Target           => Null_Unbounded_String));
+          Link_Target           => Null_Unbounded_String,
+          Hard_Link             => Null_Unbounded_String));
       return Scan_Ok;
    end Add_File;
 
@@ -482,7 +491,8 @@ package body Backup.Scanner is
           Has_Prepared_Payload  => False,
           Prepared_Payload_Path => Null_Unbounded_String,
           Prepared_Compressed_Size => 0,
-          Link_Target           => To_Unbounded_String (Target_Text)));
+          Link_Target           => To_Unbounded_String (Target_Text),
+          Hard_Link             => Null_Unbounded_String));
       return Scan_Ok;
    end Add_Symlink;
 
@@ -734,6 +744,34 @@ package body Backup.Scanner is
          return Scan_Unreadable_Input;
    end Traverse;
 
+   procedure Mark_Hard_Links (Entries : in out Entry_Vectors.Vector) is
+      First_Names : Name_Maps.Map;
+
+      function Key (Identity : Hostkit.Metadata.Entry_Identity) return String is
+        (Identity.Volume'Image & Identity.File_Number'Image
+         & Identity.Generation_High'Image & Identity.Generation_Low'Image);
+   begin
+      for Item of Entries loop
+         if Item.Kind = Entry_File then
+            declare
+               Source   : constant String := Backup.Paths.To_String (Item.Source_Path);
+               Name     : constant String := Backup.Paths.To_String (Item.Archive_Path);
+               Identity : constant Hostkit.Metadata.Entry_Identity :=
+                 Hostkit.Metadata.Entry_Identity_Of (Source);
+            begin
+               if not Identity.Available then
+                  null;
+               elsif not First_Names.Contains (Key (Identity)) then
+                  First_Names.Insert (Key (Identity), Name);
+               elsif Hostkit.Metadata_Copy.Link_Count (Hostkit.Metadata_Copy.Capture (Source)) > 1 then
+                  --  One link means that a followed symbolic link led here twice.
+                  Item.Hard_Link := To_Unbounded_String (First_Names.Element (Key (Identity)));
+               end if;
+            end;
+         end if;
+      end loop;
+   end Mark_Hard_Links;
+
    function Scan
      (Config     : Backup.CLI.Configuration;
       Report     : out Scan_Report;
@@ -802,6 +840,7 @@ package body Backup.Scanner is
          end;
       end loop;
 
+      Mark_Hard_Links (Report.Entries);
       return Scan_Ok;
    end Scan;
 

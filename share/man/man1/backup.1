@@ -68,11 +68,17 @@ List catalog archive records, list catalog entry records, or validate catalog st
 .B --create-job FILE, --run-job FILE, --job FILE
 Create or run persisted key=value backup job files.
 .TP
+.B --job-schedule COMMAND JOB_FILE
+Run a job file on the schedule that its schedule= key names. COMMAND is preview, install, status or remove. Install registers a systemd user timer, a macOS launch agent or a Windows scheduled task.
+.TP
 .B --retention-policy POLICY
 Override the job retention policy for one run. Supported policy families are count, daily, weekly, monthly, and tiered.
 .TP
 .B --incremental-from ARCHIVE, --incremental-from-manifest FILE
 Plan an incremental archive from a previous archive or manifest.
+.TP
+.B --dedup
+Store files with equal content once. Only backup can restore the copies. With --incremental-delta, files that the parent archives hold under another name are not stored again.
 .TP
 .B --incremental-delta
 With --incremental-from, store only changes. Keep the new archive in the same directory as its parents: verify and extract need all of them.

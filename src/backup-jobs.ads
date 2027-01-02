@@ -79,6 +79,8 @@ package Backup.Jobs is
       Incremental_From_Archive : Ada.Strings.Unbounded.Unbounded_String;
       Incremental_From_Manifest : Ada.Strings.Unbounded.Unbounded_String;
       Incremental_Delta : Boolean := False;
+      --  Store files with equal content once. See Backup.Deltas.
+      Deduplicate : Boolean := False;
       --  Archives per chain before a new full one. Zero selects the default.
       Full_Every : Natural := 0;
       Encrypt  : Boolean := False;

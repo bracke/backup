@@ -4,6 +4,7 @@ with Ada.Streams;
 with Ada.Streams.Stream_IO;
 with CryptoLib.Checksums;
 with Hostkit.Fs;
+with Hostkit.Metadata;
 with GNAT.OS_Lib;
 with Zlib;
 
@@ -23,6 +24,10 @@ package body Backup.Zip is
    Zip32_Max : constant Unsigned_64 := 16#FFFF_FFFF#;
    Chunk_Size : constant Stream_Element_Count := 16#4000#;
    Metadata_Extra_Id : constant Unsigned_16 := 16#BACE#;
+   Link_Extra_Id     : constant Unsigned_16 := 16#BACF#;
+   --  The "extended timestamp" that other ZIP tools read too. The DOS time has
+   --  no time zone; it is written in UTC so that archives do not depend on it.
+   Time_Extra_Id     : constant Unsigned_16 := 16#5455#;
 
    Dos_Time_Normalized : constant Unsigned_16 := 0;
    Dos_Date_Normalized : constant Unsigned_16 := 33;
@@ -43,6 +48,8 @@ package body Backup.Zip is
       Owner_UID           : Unsigned_32 := 0;
       Owner_GID           : Unsigned_32 := 0;
       Xattr_Blob          : Unbounded_String := Null_Unbounded_String;
+      Hard_Link           : Unbounded_String := Null_Unbounded_String;
+      Modified            : Unsigned_64 := 0;
    end record;
 
    package Central_Record_Vectors is new Ada.Containers.Indefinite_Vectors
@@ -111,6 +118,26 @@ package body Backup.Zip is
          Dos_Date := Dos_Date_Normalized;
    end Dos_Time_And_Date;
 
+   --  Modification time in seconds since 1970 in UTC, or 0 if it has none.
+   function Modified_Seconds (Path : Backup.Paths.File_System_Path) return Unsigned_64 is
+      Seconds : constant Long_Long_Integer :=
+        Long_Long_Integer
+          (GNAT.OS_Lib.To_C (GNAT.OS_Lib.File_Time_Stamp (Backup.Paths.To_String (Path))));
+   begin
+      return (if Seconds > 0 then Unsigned_64 (Seconds) else 0);
+   end Modified_Seconds;
+
+   --  The mode of an ordinary file: its permissions, without set-user-ID and the like.
+   function File_Mode (Path : String) return Unsigned_32 is
+      Available : Boolean;
+      Bits      : constant Natural := Hostkit.Metadata.File_Permission_Bits (Path, Available);
+   begin
+      if Available and then Hostkit.Metadata.Mode_Bits_Are_Native then
+         return 8#100000# or (Unsigned_32 (Bits) and 8#777#);
+      end if;
+      return (if Hostkit.Fs.Is_Executable (Path) then 8#100755# else 8#100644#);
+   end File_Mode;
+
    function External_Attributes
      (Path : Backup.Paths.File_System_Path;
       Kind : Source_Kind)
@@ -122,11 +149,7 @@ package body Backup.Zip is
          when Source_Symlink =>
             Unix_Mode := 16#A1FF#;
          when Source_File =>
-            Unix_Mode :=
-              (if Hostkit.Fs.Is_Executable (Backup.Paths.To_String (Path)) then
-                  16#81ED#
-               else
-                  16#81A4#);
+            Unix_Mode := File_Mode (Backup.Paths.To_String (Path));
          when Source_Generated =>
             Unix_Mode := 16#81A4#;
       end case;
@@ -680,6 +703,40 @@ package body Backup.Zip is
       Write (Output, Bytes);
    end Write_Metadata_Extra;
 
+   --  A link that does not fit is left out. Its entry still has the content.
+   function Link_Extra_Length
+     (Item : Central_Record; Used : Unsigned_16) return Unsigned_16 is
+     (if Length (Item.Hard_Link) = 0
+        or else Length (Item.Hard_Link) + 8 > Natural (Unsigned_16'Last - Used)
+      then 0
+      else Unsigned_16 (Length (Item.Hard_Link) + 8));
+
+   procedure Write_Link_Extra
+     (Output : in out File_Type;
+      Item   : Central_Record) is
+   begin
+      Write_U16 (Output, Link_Extra_Id);
+      Write_U16 (Output, Unsigned_16 (Length (Item.Hard_Link) + 4));
+      Write_U32 (Output, 16#4B4C_4B42#);
+      Write_Name (Output, To_String (Item.Hard_Link));
+   end Write_Link_Extra;
+
+   Time_Extra_Length : constant Unsigned_16 := 9;
+
+   --  The field holds a signed 32-bit number.
+   function Has_Time_Extra (Modified : Unsigned_64) return Boolean is
+     (Modified in 1 .. 16#7FFF_FFFF#);
+
+   procedure Write_Time_Extra
+     (Output   : in out File_Type;
+      Modified : Unsigned_64) is
+   begin
+      Write_U16 (Output, Time_Extra_Id);
+      Write_U16 (Output, Time_Extra_Length - 4);
+      Write (Output, [1 => 1]);
+      Write_U32 (Output, Unsigned_32 (Modified));
+   end Write_Time_Extra;
+
    procedure Write_Local_Header
      (Output              : in out File_Type;
       Name                : String;
@@ -689,6 +746,7 @@ package body Backup.Zip is
       Uncompressed_Size   : Unsigned_64;
       Dos_Time            : Unsigned_16;
       Dos_Date            : Unsigned_16;
+      Modified            : Unsigned_64;
       Use_Data_Descriptor : Boolean)
    is
       Use_Zip64 : constant Boolean :=
@@ -697,7 +755,8 @@ package body Backup.Zip is
         (if Use_Zip64 then
            20
          else
-           0);
+           0)
+        + (if Has_Time_Extra (Modified) then Time_Extra_Length else 0);
    begin
       Write_U32 (Output, 16#0403_4B50#);
       Write_U16 (Output, (if Use_Zip64 then
@@ -711,26 +770,31 @@ package body Backup.Zip is
       Write_U32 (Output, (if Use_Data_Descriptor then 0 else Crc));
       Write_U32
         (Output,
-         (if Use_Data_Descriptor then
-            0
-          elsif Use_Zip64 then
+         (if Use_Zip64 then
             16#FFFF_FFFF#
+          elsif Use_Data_Descriptor then
+            0
           else
             Zip32_Size_Field (Compressed_Size)));
       Write_U32
         (Output,
-         (if Use_Data_Descriptor then
-            0
-          elsif Use_Zip64 then
+         (if Use_Zip64 then
             16#FFFF_FFFF#
+          elsif Use_Data_Descriptor then
+            0
           else
             Zip32_Size_Field (Uncompressed_Size)));
       Write_U16 (Output, Name_Length_U16 (Name));
       Write_U16 (Output, Extra_Length);
       Write_Name (Output, Name);
-      if Use_Zip64 and then not Use_Data_Descriptor then
+      if Use_Zip64 then
          Write_Local_Zip64_Extra
-           (Output, Compressed_Size, Uncompressed_Size);
+           (Output,
+            (if Use_Data_Descriptor then 0 else Compressed_Size),
+            (if Use_Data_Descriptor then 0 else Uncompressed_Size));
+      end if;
+      if Has_Time_Extra (Modified) then
+         Write_Time_Extra (Output, Modified);
       end if;
    end Write_Local_Header;
 
@@ -739,6 +803,7 @@ package body Backup.Zip is
       Method_Kind       : Compression_Method;
       Name              : String;
       Dos_Time, Dos_Date : Unsigned_16;
+      Modified          : Unsigned_64;
       Output            : in out File_Type;
       Crc               : out Unsigned_32;
       Uncompressed_Size : out Unsigned_64;
@@ -791,7 +856,7 @@ package body Backup.Zip is
          --  Without an end marker, streaming readers need both sizes
          --  before the first byte of the compressed member.
          Write_Local_Header (Output, Name, Crc, Method_Kind, Compressed_Size, Uncompressed_Size,
-                             Dos_Time, Dos_Date, Use_Data_Descriptor => False);
+                             Dos_Time, Dos_Date, Modified, Use_Data_Descriptor => False);
       end if;
       return Result : constant Write_Result :=
         Copy_Prepared_Deflated (Payload_Path, Output, Compressed_Size)
@@ -831,6 +896,7 @@ package body Backup.Zip is
       Name      : constant String := Backup.Paths.To_String (Item.Archive_Path);
       Use_Zip64 : constant Boolean := Needs_Zip64_Central (Item);
       Extra_Length : Unsigned_16 := Metadata_Extra_Length (Item);
+      Link_Length  : Unsigned_16;
       Version_Made_By : constant Unsigned_16 :=
         (if Item.Kind = Source_Symlink then
            16#031E#
@@ -849,6 +915,12 @@ package body Backup.Zip is
             Extra_Length := Extra_Length + 8;
          end if;
       end if;
+
+      if Has_Time_Extra (Item.Modified) then
+         Extra_Length := Extra_Length + Time_Extra_Length;
+      end if;
+      Link_Length := Link_Extra_Length (Item, Extra_Length);
+      Extra_Length := Extra_Length + Link_Length;
 
       Write_U32 (Output, 16#0201_4B50#);
       Write_U16 (Output, Version_Made_By);
@@ -875,7 +947,13 @@ package body Backup.Zip is
       if Use_Zip64 then
          Write_Central_Zip64_Extra (Output, Item);
       end if;
+      if Has_Time_Extra (Item.Modified) then
+         Write_Time_Extra (Output, Item.Modified);
+      end if;
       Write_Metadata_Extra (Output, Item);
+      if Link_Length > 0 then
+         Write_Link_Extra (Output, Item);
+      end if;
    end Write_Central_Header;
 
    procedure Write_Zip64_End_Record
@@ -944,7 +1022,8 @@ package body Backup.Zip is
 
    function Create_Archive
      (Output_Path : String;
-      Entries     : Source_Entry_Vectors.Vector)
+      Entries     : Source_Entry_Vectors.Vector;
+      Expected    : Content_Maps.Map := Content_Maps.Empty_Map)
       return Write_Result
    is
       Output          : File_Type;
@@ -995,6 +1074,7 @@ package body Backup.Zip is
             Compressed_Size_64 : Unsigned_64;
             Entry_Dos_Time     : Unsigned_16;
             Entry_Dos_Date     : Unsigned_16;
+            Entry_Modified     : Unsigned_64;
             Entry_External     : Unsigned_32;
             Entry_Has_Owner    : Boolean;
             Entry_UID          : Unsigned_32;
@@ -1006,6 +1086,12 @@ package body Backup.Zip is
                Status := Analyze_Content (Item.Content, Crc, Size_64);
             else
                Status := Analyze_Source (Item.Source_Path, Crc, Size_64);
+               if Status = Write_Ok
+                 and then Expected.Contains (Name)
+                 and then Expected.Element (Name) /= (Crc, Size_64)
+               then
+                  Status := Write_Source_Changed;
+               end if;
             end if;
             if Status /= Write_Ok then
                Close (Output);
@@ -1022,6 +1108,8 @@ package body Backup.Zip is
 
             Dos_Time_And_Date
               (Item.Source_Path, Item.Kind, Entry_Dos_Time, Entry_Dos_Date);
+            Entry_Modified :=
+              (if Item.Kind = Source_File then Modified_Seconds (Item.Source_Path) else 0);
             Entry_External := External_Attributes (Item.Source_Path, Item.Kind);
             if Item.Generated or else Item.Kind /= Source_File then
                Entry_Internal := Content_Internal_Attributes (Item.Content);
@@ -1046,7 +1134,7 @@ package body Backup.Zip is
                Write_Local_Header
                  (Output, Name, Crc, Item.Method,
                   Compressed_Size_64, Size_64,
-                  Entry_Dos_Time, Entry_Dos_Date,
+                  Entry_Dos_Time, Entry_Dos_Date, Entry_Modified,
                   Use_Data_Descriptor => Item.Method /= Stored);
             end if;
             if Item.Method = Stored then
@@ -1080,6 +1168,7 @@ package body Backup.Zip is
                      end if;
                      Status := Copy_Source_External
                        (Item.Source_Path, Item.Method, Name, Entry_Dos_Time, Entry_Dos_Date,
+                        Entry_Modified,
                         Output, Crc, Size_64, Compressed_Size_64);
                end case;
 
@@ -1114,7 +1203,9 @@ package body Backup.Zip is
                 Has_Owner           => Entry_Has_Owner,
                 Owner_UID           => Entry_UID,
                 Owner_GID           => Entry_GID,
-                Xattr_Blob          => Entry_Xattrs));
+                Xattr_Blob          => Entry_Xattrs,
+                Hard_Link           => Item.Hard_Link,
+                Modified            => Entry_Modified));
          end;
       end loop;
 
@@ -1152,6 +1243,7 @@ package body Backup.Zip is
       Result : File_Metadata;
    begin
       Dos_Time_And_Date (Path, Source_File, Result.Dos_Time, Result.Dos_Date);
+      Result.Modified := Modified_Seconds (Path);
       Result.External_Attrs := External_Attributes (Path, Source_File);
       Backup.Platform.Owner_Ids
         (Name, Result.Has_Owner, Result.Owner_UID, Result.Owner_GID);

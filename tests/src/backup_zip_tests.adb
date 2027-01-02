@@ -114,7 +114,8 @@ procedure Backup_Zip_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => Ada.Strings.Unbounded.Null_Unbounded_String);
+         Content      => Ada.Strings.Unbounded.Null_Unbounded_String,
+         Hard_Link    => Ada.Strings.Unbounded.Null_Unbounded_String);
    end Make_Source_Entry;
 
    function Make_Scanner_Entry
@@ -144,7 +145,8 @@ procedure Backup_Zip_Tests is
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
          Link_Target           =>
-            Ada.Strings.Unbounded.Null_Unbounded_String);
+            Ada.Strings.Unbounded.Null_Unbounded_String,
+         Hard_Link             => Ada.Strings.Unbounded.Null_Unbounded_String);
    end Make_Scanner_Entry;
 
    function Make_Generated_Entry
@@ -169,7 +171,8 @@ procedure Backup_Zip_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => Ada.Strings.Unbounded.To_Unbounded_String (Content));
+         Content      => Ada.Strings.Unbounded.To_Unbounded_String (Content),
+         Hard_Link    => Ada.Strings.Unbounded.Null_Unbounded_String);
    end Make_Generated_Entry;
 
    function Make_Symlink_Entry
@@ -196,7 +199,8 @@ procedure Backup_Zip_Tests is
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
          Content      =>
-           Ada.Strings.Unbounded.To_Unbounded_String (Target_Text));
+           Ada.Strings.Unbounded.To_Unbounded_String (Target_Text),
+         Hard_Link    => Ada.Strings.Unbounded.Null_Unbounded_String);
    end Make_Symlink_Entry;
 
    function Read_All (Path : String) return Stream_Element_Array is
@@ -567,7 +571,8 @@ begin
          Zip_Data : constant Stream_Element_Array := Read_All (Output);
          Central  : constant Stream_Element_Offset :=
            Find_Signature (Zip_Data, 16#0201_4B50#);
-         Payload  : constant Stream_Element_Offset := 31 + 7;
+         Payload  : constant Stream_Element_Offset :=
+           31 + 7 + Stream_Element_Offset (U16_At (Zip_Data, 29));
          CSize    : constant Unsigned_32 := U32_At (Zip_Data, Central + 20);
          Descriptor : constant Stream_Element_Offset :=
            Payload + Stream_Element_Offset (CSize);
@@ -578,6 +583,9 @@ begin
          Manifest_Status  : Backup.Manifest.Build_Result;
       begin
          Check (U16_At (Zip_Data, 7) = 8, "local header uses data descriptor");
+         Check
+           (U16_At (Zip_Data, 29) = 9 and then U16_At (Zip_Data, 31 + 7) = 16#5455#,
+            "local header has only the modification time as extra field");
          Check (U16_At (Zip_Data, 9) = 8, "local header uses deflate");
          Check (U32_At (Zip_Data, 15) = 0, "deflated local CRC is deferred");
          Check (U32_At (Zip_Data, 19) = 0, "deflated local compressed size is deferred");
@@ -641,7 +649,8 @@ begin
          Zip_Data : constant Stream_Element_Array := Read_All (Output);
          Central  : constant Stream_Element_Offset :=
            Find_Signature (Zip_Data, 16#0201_4B50#);
-         Payload  : constant Stream_Element_Offset := 31 + 9;
+         Payload  : constant Stream_Element_Offset :=
+           31 + 9 + Stream_Element_Offset (U16_At (Zip_Data, 29));
          CSize    : constant Unsigned_32 := U32_At (Zip_Data, Central + 20);
          Descriptor : constant Stream_Element_Offset :=
            Payload + Stream_Element_Offset (CSize);
@@ -674,7 +683,8 @@ begin
          Zip_Data : constant Stream_Element_Array := Read_All (Output);
          Central  : constant Stream_Element_Offset :=
            Find_Signature (Zip_Data, 16#0201_4B50#);
-         Payload  : constant Stream_Element_Offset := 31 + 9;
+         Payload  : constant Stream_Element_Offset :=
+           31 + 9 + Stream_Element_Offset (U16_At (Zip_Data, 29));
          CSize    : constant Unsigned_32 := U32_At (Zip_Data, Central + 20);
          Descriptor : constant Stream_Element_Offset :=
            Payload + Stream_Element_Offset (CSize);

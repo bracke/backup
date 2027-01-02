@@ -1,3 +1,5 @@
+with Ada.Calendar;
+with Ada.Calendar.Formatting;
 with Ada.Exceptions;
 with Ada.Streams;
 with Ada.Strings.Fixed;
@@ -13,6 +15,7 @@ with Backup.Zip_Payloads;
 
 package body Backup.Verify is
    Metadata_Extra_Id : constant Interfaces.Unsigned_16 := 16#BACE#;
+   Link_Extra_Id     : constant Interfaces.Unsigned_16 := 16#BACF#;
    use Ada.Streams;
    use Ada.Strings.Unbounded;
    use Interfaces;
@@ -37,6 +40,8 @@ package body Backup.Verify is
       Owner_UID         : Unsigned_32 := 0;
       Owner_GID         : Unsigned_32 := 0;
       Xattr_Blob        : Unbounded_String := Null_Unbounded_String;
+      Hard_Link         : Unbounded_String := Null_Unbounded_String;
+      Modified          : Unsigned_64 := 0;
       General_Flags     : Unsigned_16 := 0;
       Version_Needed    : Unsigned_16 := 20;
       Uses_Zip64_Sizes : Boolean := False;
@@ -217,6 +222,9 @@ package body Backup.Verify is
       Append (Text, ", " & Q ("xattr_count") & ": " & Decimal (Unsigned_64 (Xattr_Count (Item))));
       Append (Text, ", " & Q ("has_acl") & ": ");
       Append (Text, (if Has_ACL_Xattr (Item) then "true" else "false"));
+      if Length (Item.Hard_Link) > 0 then
+         Append (Text, ", " & Q ("hard_link") & ": " & Q (To_String (Item.Hard_Link)));
+      end if;
       Append (Text, "}");
    end Append_JSON_Metadata;
 
@@ -454,60 +462,6 @@ package body Backup.Verify is
       return Text;
    end Directory_Archive_Name;
 
-   procedure Parse_Metadata_Extra
-     (Data       : Image;
-      First      : Stream_Element_Offset;
-      Last       : Stream_Element_Offset;
-      Has_Owner  : out Boolean;
-      Owner_UID  : out Unsigned_32;
-      Owner_GID  : out Unsigned_32;
-      Xattr_Blob : out Unbounded_String)
-   is
-      Pos : Stream_Element_Offset := First;
-   begin
-      Has_Owner := False;
-      Owner_UID := 0;
-      Owner_GID := 0;
-      Xattr_Blob := Null_Unbounded_String;
-      while Pos + 3 <= Last loop
-         declare
-            Header : constant Unsigned_16 := U16_At (Data, Pos);
-            Size   : constant Unsigned_16 := U16_At (Data, Pos + 2);
-            Body_Pos : constant Stream_Element_Offset := Pos + 4;
-            Stop   : constant Stream_Element_Offset := Body_Pos + Stream_Element_Offset (Size) - 1;
-         begin
-            exit when Stop > Last;
-            if Header = Metadata_Extra_Id
-              and then Size >= 16
-              and then U32_At (Data, Body_Pos) = 16#444D_4B42#
-              and then U16_At (Data, Body_Pos + 4) = 1
-            then
-               declare
-                  Flags : constant Unsigned_16 := U16_At (Data, Body_Pos + 6);
-               begin
-                  if (Flags and 1) /= 0 then
-                     Has_Owner := True;
-                     Owner_UID := U32_At (Data, Body_Pos + 8);
-                     Owner_GID := U32_At (Data, Body_Pos + 12);
-                  end if;
-                  if (Flags and 2) /= 0 and then Size > 16 then
-                     for I in Body_Pos + 16 .. Stop loop
-                        Append (Xattr_Blob, Character'Val (Integer (Data (I))));
-                     end loop;
-                  end if;
-               end;
-            end if;
-            Pos := Stop + 1;
-         end;
-      end loop;
-   exception
-      when others =>
-         Has_Owner := False;
-         Owner_UID := 0;
-         Owner_GID := 0;
-         Xattr_Blob := Null_Unbounded_String;
-   end Parse_Metadata_Extra;
-
    function Bytes_To_String
      (Data  : Image;
       First : Stream_Element_Offset;
@@ -523,6 +477,104 @@ package body Backup.Verify is
       end loop;
       return Result;
    end Bytes_To_String;
+
+   --  A DOS time in UTC as seconds since 1970, or 0 if it is not a valid time.
+   function Dos_Seconds (Dos_Time, Dos_Date : Unsigned_16) return Unsigned_64 is
+      use Ada.Calendar;
+   begin
+      return Unsigned_64
+        (Ada.Calendar.Formatting.Time_Of
+           (Year       => Year_Number (1980 + Shift_Right (Dos_Date, 9)),
+            Month      => Month_Number (Shift_Right (Dos_Date, 5) and 16#0F#),
+            Day        => Day_Number (Dos_Date and 16#1F#),
+            Hour       => Ada.Calendar.Formatting.Hour_Number (Shift_Right (Dos_Time, 11)),
+            Minute     => Ada.Calendar.Formatting.Minute_Number (Shift_Right (Dos_Time, 5) and 16#3F#),
+            Second     => Ada.Calendar.Formatting.Second_Number ((Dos_Time and 16#1F#) * 2),
+            Time_Zone  => 0)
+         - Ada.Calendar.Formatting.Time_Of (1970, 1, 1, Time_Zone => 0));
+   exception
+      when Constraint_Error | Ada.Calendar.Time_Error =>
+         return 0;
+   end Dos_Seconds;
+
+   procedure Parse_Metadata_Extra
+     (Data       : Image;
+      First      : Stream_Element_Offset;
+      Last       : Stream_Element_Offset;
+      Has_Owner  : out Boolean;
+      Owner_UID  : out Unsigned_32;
+      Owner_GID  : out Unsigned_32;
+      Xattr_Blob : out Unbounded_String;
+      Hard_Link  : out Unbounded_String;
+      Dos_Time   : Unsigned_16;
+      Dos_Date   : Unsigned_16;
+      Modified   : out Unsigned_64)
+   is
+      Pos : Stream_Element_Offset := First;
+      --  Only backup writes its metadata field, and its DOS times are in UTC.
+      Is_Own : Boolean := False;
+   begin
+      Has_Owner := False;
+      Owner_UID := 0;
+      Owner_GID := 0;
+      Xattr_Blob := Null_Unbounded_String;
+      Hard_Link := Null_Unbounded_String;
+      Modified := 0;
+      while Pos + 3 <= Last loop
+         declare
+            Header : constant Unsigned_16 := U16_At (Data, Pos);
+            Size   : constant Unsigned_16 := U16_At (Data, Pos + 2);
+            Body_Pos : constant Stream_Element_Offset := Pos + 4;
+            Stop   : constant Stream_Element_Offset := Body_Pos + Stream_Element_Offset (Size) - 1;
+         begin
+            exit when Stop > Last;
+            if Header = Link_Extra_Id
+              and then Size > 4
+              and then U32_At (Data, Body_Pos) = 16#4B4C_4B42#
+            then
+               Hard_Link := To_Unbounded_String (Bytes_To_String (Data, Body_Pos + 4, Stop));
+            end if;
+            if Header = 16#5455# and then Size >= 5 and then (Data (Body_Pos) and 1) = 1
+              and then U32_At (Data, Body_Pos + 1) <= 16#7FFF_FFFF#
+            then
+               Modified := Unsigned_64 (U32_At (Data, Body_Pos + 1));
+            end if;
+            if Header = Metadata_Extra_Id
+              and then Size >= 16
+              and then U32_At (Data, Body_Pos) = 16#444D_4B42#
+              and then U16_At (Data, Body_Pos + 4) = 1
+            then
+               declare
+                  Flags : constant Unsigned_16 := U16_At (Data, Body_Pos + 6);
+               begin
+                  Is_Own := True;
+                  if (Flags and 1) /= 0 then
+                     Has_Owner := True;
+                     Owner_UID := U32_At (Data, Body_Pos + 8);
+                     Owner_GID := U32_At (Data, Body_Pos + 12);
+                  end if;
+                  if (Flags and 2) /= 0 and then Size > 16 then
+                     for I in Body_Pos + 16 .. Stop loop
+                        Append (Xattr_Blob, Character'Val (Integer (Data (I))));
+                     end loop;
+                  end if;
+               end;
+            end if;
+            Pos := Stop + 1;
+         end;
+      end loop;
+      if Is_Own and then Modified = 0 then
+         Modified := Dos_Seconds (Dos_Time, Dos_Date);
+      end if;
+   exception
+      when others =>
+         Has_Owner := False;
+         Owner_UID := 0;
+         Owner_GID := 0;
+         Xattr_Blob := Null_Unbounded_String;
+         Hard_Link := Null_Unbounded_String;
+         Modified := 0;
+   end Parse_Metadata_Extra;
 
    function Can_Stringify (Count : Unsigned_64) return Boolean is
    begin
@@ -887,6 +939,8 @@ package body Backup.Verify is
                         Meta_UID       : Unsigned_32;
                         Meta_GID       : Unsigned_32;
                         Meta_Xattrs    : Unbounded_String;
+                        Meta_Link      : Unbounded_String;
+                        Meta_Modified  : Unsigned_64;
                         AES_Info       : AES_Extra_Info;
                      begin
                         if Record_Last > Stop or else Name_Len = 0 then
@@ -946,7 +1000,8 @@ package body Backup.Verify is
                            Report.Has_Zip64 := True;
                         end if;
                         Parse_Metadata_Extra
-                          (Data, Extra_First, Extra_Last, Meta_Has_Owner, Meta_UID, Meta_GID, Meta_Xattrs);
+                          (Data, Extra_First, Extra_Last, Meta_Has_Owner, Meta_UID, Meta_GID, Meta_Xattrs,
+                           Meta_Link, Mod_Time, Mod_Date, Meta_Modified);
                         AES_Info := Parse_AES_Extra (Data, Extra_First, Extra_Last);
                         if Method = 99 and then (not AES_Info.Present or else not AES_Info.Valid) then
                            Diagnostic := To_Unbounded_String ("AES ZIP extra field is invalid");
@@ -1004,6 +1059,8 @@ package body Backup.Verify is
                                Owner_UID         => Meta_UID,
                                Owner_GID         => Meta_GID,
                                Xattr_Blob        => Meta_Xattrs,
+                               Hard_Link         => Meta_Link,
+                               Modified          => Meta_Modified,
                                General_Flags     => Flags,
                                Version_Needed    => Version_Needed,
                                Uses_Zip64_Sizes =>
@@ -1395,6 +1452,8 @@ package body Backup.Verify is
                                Owner_UID         => Central_Item.Owner_UID,
                                Owner_GID         => Central_Item.Owner_GID,
                                Xattr_Blob        => Central_Item.Xattr_Blob,
+                               Hard_Link         => Central_Item.Hard_Link,
+                               Modified          => Central_Item.Modified,
                                Link_Target       =>
                                  (if (Central_Item.External_Attrs and 16#F000_0000#) = 16#A000_0000# then
                                      Entry_Content

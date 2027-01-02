@@ -8,7 +8,6 @@ with Http_Client.Crypto;
 
 with Backup.Metadata;
 with Backup.Paths;
-with Backup.Zip;
 
 package body Backup.Deltas is
    use Ada.Strings.Unbounded;
@@ -25,6 +24,8 @@ package body Backup.Deltas is
    use type Backup.Zip.Write_Result;
 
    Format_Line : constant String := "backup-delta-v1";
+   --  Adds copies and digests, and indexes of full archives.
+   Format_Line_2 : constant String := "backup-delta-v2";
 
    Malformed : exception;
 
@@ -41,9 +42,33 @@ package body Backup.Deltas is
          Element_Type => Raw_Layer);
    end Raw_Layers;
 
-   package Layer_Numbers is new Ada.Containers.Indefinite_Ordered_Maps
+   --  The archive in a chain, and the entry in it, that holds some content.
+   type Content_Place is record
+      Layer     : Positive;
+      Stored_As : Unbounded_String;
+   end record;
+
+   package Place_Maps is new Ada.Containers.Indefinite_Ordered_Maps
      (Key_Type     => String,
-      Element_Type => Positive);
+      Element_Type => Content_Place);
+
+   --  The entry for a copied file: its own name and metadata, and the content
+   --  and position of the entry that stores it.
+   function As_Copy
+     (Path    : String;
+      Copy    : Copied_File;
+      Content : Backup.Verify.Verified_Entry) return Backup.Verify.Verified_Entry is
+     ((Content with delta
+         Archive_Path   => To_Unbounded_String (Path),
+         Dos_Time       => Copy.Metadata.Dos_Time,
+         Dos_Date       => Copy.Metadata.Dos_Date,
+         External_Attrs => Copy.Metadata.External_Attrs,
+         Has_Owner      => Copy.Metadata.Has_Owner,
+         Owner_UID      => Copy.Metadata.Owner_UID,
+         Owner_GID      => Copy.Metadata.Owner_GID,
+         Xattr_Blob     => Copy.Metadata.Xattr_Blob,
+         Hard_Link      => Copy.Hard_Link,
+         Modified       => Copy.Metadata.Modified));
 
    function Decimal (Value : Unsigned_64) return String is
       Image : constant String := Value'Image;
@@ -118,16 +143,40 @@ package body Backup.Deltas is
          Append (Result, Text & ASCII.LF);
       end Line;
    begin
-      Line (Format_Line);
-      Line ("parent " & Escape (To_String (Index.Parent_Name)));
-      Line ("parent-size " & Decimal (Index.Parent_Size));
-      Line ("parent-sha256 " & To_String (Index.Parent_SHA256));
-      Line ("depth " & Decimal (Unsigned_64 (Index.Depth)));
+      if Index.Parent_Name = "" then
+         Line (Format_Line_2);
+         Line ("no-parent");
+      else
+         Line (if Index.Copies.Is_Empty and then Index.Digests.Is_Empty then Format_Line else Format_Line_2);
+         Line ("parent " & Escape (To_String (Index.Parent_Name)));
+         Line ("parent-size " & Decimal (Index.Parent_Size));
+         Line ("parent-sha256 " & To_String (Index.Parent_SHA256));
+         Line ("depth " & Decimal (Unsigned_64 (Index.Depth)));
+      end if;
       for Path of Index.Stored loop
          Line ("stored " & Escape (Path));
       end loop;
       for Path of Index.Inherited loop
          Line ("inherited " & Escape (Path));
+      end loop;
+      for Position in Index.Digests.Iterate loop
+         Line ("digest " & Text_Maps.Element (Position) & ' ' & Escape (Text_Maps.Key (Position)));
+      end loop;
+      for Position in Index.Copies.Iterate loop
+         declare
+            Item : Copied_File renames Index.Copies.Constant_Reference (Position);
+            Meta : Backup.Zip.File_Metadata renames Item.Metadata;
+         begin
+            Line ("copy " & Escape (Copy_Maps.Key (Position)));
+            Line ((if Item.From_Parent then "from-parent " else "from-stored ") & Escape (To_String (Item.Source)));
+            Line ("content " & Decimal (Unsigned_64 (Item.Crc32)) & ' ' & Decimal (Item.Size));
+            Line ("metadata " & Decimal (Unsigned_64 (Meta.Dos_Time)) & ' ' & Decimal (Unsigned_64 (Meta.Dos_Date))
+                  & ' ' & Decimal (Unsigned_64 (Meta.External_Attrs)) & (if Meta.Has_Owner then " 1 " else " 0 ")
+                  & Decimal (Unsigned_64 (Meta.Owner_UID)) & ' ' & Decimal (Unsigned_64 (Meta.Owner_GID))
+                  & ' ' & Decimal (Meta.Modified));
+            Line ("xattrs=" & Escape (To_String (Meta.Xattr_Blob)));
+            Line ("link=" & Escape (To_String (Item.Hard_Link)));
+         end;
       end loop;
       Line ("end");
       return Result;
@@ -135,8 +184,9 @@ package body Backup.Deltas is
 
    --  Raises Malformed unless Text is exactly what Image writes.
    function Parse (Text : String) return Delta_Index is
-      Result : Delta_Index;
-      Pos    : Positive := Text'First;
+      Result    : Delta_Index;
+      Pos       : Positive := Text'First;
+      Extended  : Boolean;
 
       function Next_Line return String is
          First : constant Positive := Pos;
@@ -151,52 +201,142 @@ package body Backup.Deltas is
          return Text (First .. Pos - 2);
       end Next_Line;
 
-      function Has_Key (Line, Key : String) return Boolean is
+      function Has_Key (Line, Key : String; Separator : Character := ' ') return Boolean is
         (Line'Length > Key'Length
-         and then Line (Line'First .. Line'First + Key'Length) = Key & ' ');
+         and then Line (Line'First .. Line'First + Key'Length) = Key & Separator);
 
-      function Value (Line, Key : String) return String is
-        (if Has_Key (Line, Key) then Line (Line'First + Key'Length + 1 .. Line'Last)
+      function Value (Line, Key : String; Separator : Character := ' ') return String is
+        (if Has_Key (Line, Key, Separator) then Line (Line'First + Key'Length + 1 .. Line'Last)
          else raise Malformed with "expected " & Key);
 
-      procedure Add (Set : in out Path_Sets.Set; Path : String) is
-         Checked  : Backup.Paths.Archive_Path;
-         Position : Path_Sets.Cursor;
-         Inserted : Boolean;
+      --  The numbers of a line, separated by single blanks.
+      type Number_Array is array (Positive range <>) of Unsigned_64;
+      function Numbers (Line : String; Count : Positive) return Number_Array is
+         Result : Number_Array (1 .. Count);
+         First  : Positive := Line'First;
+         Last   : Natural;
+      begin
+         for I in Result'Range loop
+            Last := First - 1;
+            while Last < Line'Last and then Line (Last + 1) /= ' ' loop
+               Last := Last + 1;
+            end loop;
+            Result (I) := Parse_Decimal (Line (First .. Last));
+            if (I = Count) /= (Last = Line'Last) then
+               raise Malformed with "bad number list";
+            end if;
+            First := Last + 2;
+         end loop;
+         return Result;
+      end Numbers;
+
+      function Bounded (Value, Limit : Unsigned_64) return Unsigned_64 is
+        (if Value <= Limit then Value else raise Malformed with "number out of range");
+
+      function Checked_Path (Path : String) return String is
+         Checked : Backup.Paths.Archive_Path;
       begin
          if Backup.Paths.Make_Archive_Path (Path, Checked) /= Backup.Paths.Valid
            or else Backup.Paths.To_String (Checked) /= Path
-           or else Result.Stored.Contains (Path)
          then
             raise Malformed with "bad path";
          end if;
-         Set.Insert (Path, Position, Inserted);
-         if not Inserted then
+         return Path;
+      end Checked_Path;
+
+      function New_Path (Path : String) return String is
+      begin
+         if Result.Stored.Contains (Path) or else Result.Inherited.Contains (Path)
+           or else Result.Copies.Contains (Path)
+         then
             raise Malformed with "repeated path";
          end if;
-      end Add;
-   begin
-      if Next_Line /= Format_Line then
-         raise Malformed with "unknown format";
-      end if;
-      Result.Parent_Name := To_Unbounded_String (Unescape (Value (Next_Line, "parent")));
-      Result.Parent_Size := Parse_Decimal (Value (Next_Line, "parent-size"));
-      Result.Parent_SHA256 := To_Unbounded_String (Value (Next_Line, "parent-sha256"));
-      declare
-         Depth : constant Unsigned_64 := Parse_Decimal (Value (Next_Line, "depth"));
+         return Checked_Path (Path);
+      end New_Path;
+
+      function Is_Digest (Text : String) return Boolean is
+        (Text'Length = 64 and then (for all Ch of Text => Ch in '0' .. '9' | 'a' .. 'f'));
+
+      procedure Add_Digest (Line : String) is
       begin
-         if Depth not in 2 .. Unsigned_64 (Positive'Last) then
-            raise Malformed with "bad depth";
+         if Line'Length < 66 or else Line (Line'First + 64) /= ' '
+           or else not Is_Digest (Line (Line'First .. Line'First + 63))
+         then
+            raise Malformed with "bad digest";
          end if;
-         Result.Depth := Positive (Depth);
+         declare
+            Path : constant String := Unescape (Line (Line'First + 65 .. Line'Last));
+         begin
+            if not Result.Stored.Contains (Path) or else Result.Digests.Contains (Path) then
+               raise Malformed with "digest without a stored file";
+            end if;
+            Result.Digests.Insert (Path, Line (Line'First .. Line'First + 63));
+         end;
+      end Add_Digest;
+
+      procedure Add_Copy (Path : String) is
+         Item   : Copied_File;
+         Source : constant String := Next_Line;
+      begin
+         Item.From_Parent := Has_Key (Source, "from-parent");
+         Item.Source := To_Unbounded_String
+           (Checked_Path (Unescape (Value (Source, (if Item.From_Parent then "from-parent" else "from-stored")))));
+         if (Item.From_Parent and then Result.Parent_Name = "")
+           or else (not Item.From_Parent and then not Result.Stored.Contains (To_String (Item.Source)))
+         then
+            raise Malformed with "copy without a source";
+         end if;
+         declare
+            Content : constant Number_Array := Numbers (Value (Next_Line, "content"), 2);
+            Meta    : constant Number_Array := Numbers (Value (Next_Line, "metadata"), 7);
+         begin
+            Item.Crc32 := Unsigned_32 (Bounded (Content (1), Unsigned_64 (Unsigned_32'Last)));
+            Item.Size := Content (2);
+            Item.Metadata :=
+              (Dos_Time       => Unsigned_16 (Bounded (Meta (1), Unsigned_64 (Unsigned_16'Last))),
+               Dos_Date       => Unsigned_16 (Bounded (Meta (2), Unsigned_64 (Unsigned_16'Last))),
+               External_Attrs => Unsigned_32 (Bounded (Meta (3), Unsigned_64 (Unsigned_32'Last))),
+               Has_Owner      => Bounded (Meta (4), 1) = 1,
+               Owner_UID      => Unsigned_32 (Bounded (Meta (5), Unsigned_64 (Unsigned_32'Last))),
+               Owner_GID      => Unsigned_32 (Bounded (Meta (6), Unsigned_64 (Unsigned_32'Last))),
+               Xattr_Blob     => To_Unbounded_String (Unescape (Value (Next_Line, "xattrs", '='))),
+               Modified       => Meta (7));
+         end;
+         Item.Hard_Link := To_Unbounded_String (Unescape (Value (Next_Line, "link", '=')));
+         Result.Copies.Insert (Path, Item);
+      end Add_Copy;
+   begin
+      Result.Present := True;
+      declare
+         Format : constant String := Next_Line;
+      begin
+         Extended := Format = Format_Line_2;
+         if not Extended and then Format /= Format_Line then
+            raise Malformed with "unknown format; it may need a newer version of backup";
+         end if;
       end;
-      if not Is_Plain_File_Name (To_String (Result.Parent_Name))
-        or else Length (Result.Parent_SHA256) /= 64
-        or else (for some Ch of To_String (Result.Parent_SHA256) =>
-                   Ch not in '0' .. '9' | 'a' .. 'f')
-      then
-         raise Malformed with "bad parent";
-      end if;
+      declare
+         First : constant String := Next_Line;
+      begin
+         if not Extended or else First /= "no-parent" then
+            Result.Parent_Name := To_Unbounded_String (Unescape (Value (First, "parent")));
+            Result.Parent_Size := Parse_Decimal (Value (Next_Line, "parent-size"));
+            Result.Parent_SHA256 := To_Unbounded_String (Value (Next_Line, "parent-sha256"));
+            declare
+               Depth : constant Unsigned_64 := Parse_Decimal (Value (Next_Line, "depth"));
+            begin
+               if Depth not in 2 .. Unsigned_64 (Positive'Last) then
+                  raise Malformed with "bad depth";
+               end if;
+               Result.Depth := Positive (Depth);
+            end;
+            if not Is_Plain_File_Name (To_String (Result.Parent_Name))
+              or else not Is_Digest (To_String (Result.Parent_SHA256))
+            then
+               raise Malformed with "bad parent";
+            end if;
+         end if;
+      end;
 
       loop
          declare
@@ -204,9 +344,15 @@ package body Backup.Deltas is
          begin
             exit when Line = "end";
             if Has_Key (Line, "stored") then
-               Add (Result.Stored, Unescape (Value (Line, "stored")));
+               Result.Stored.Insert (New_Path (Unescape (Value (Line, "stored"))));
+            elsif Extended and then Has_Key (Line, "digest") then
+               Add_Digest (Value (Line, "digest"));
+            elsif Extended and then Has_Key (Line, "copy") then
+               Add_Copy (New_Path (Unescape (Value (Line, "copy"))));
+            elsif Result.Parent_Name /= "" then
+               Result.Inherited.Insert (New_Path (Unescape (Value (Line, "inherited"))));
             else
-               Add (Result.Inherited, Unescape (Value (Line, "inherited")));
+               raise Malformed with "unexpected line";
             end if;
          end;
       end loop;
@@ -325,7 +471,7 @@ package body Backup.Deltas is
             end if;
             Index := Parse (To_String (Text));
          end;
-         return Read_Delta;
+         return (if Index.Parent_Name = "" then Read_Full else Read_Delta);
       end Read_Open_File;
    begin
       Index := (others => <>);
@@ -441,7 +587,7 @@ package body Backup.Deltas is
          Result.Status := Read_Plain_Index (To_String (Work_Path), Result.Index);
          for Item of Report.Entries loop
             if To_String (Item.Archive_Path) = Index_Path then
-               if Result.Status /= Read_Delta then
+               if not Result.Index.Present then
                   raise Malformed with "the index is not the first entry";
                end if;
             elsif Item.Kind /= Backup.Verify.Entry_Manifest then
@@ -449,7 +595,7 @@ package body Backup.Deltas is
             end if;
          end loop;
 
-         if Result.Status = Read_Delta
+         if Result.Index.Present
            and then
              (Result.Entries.Length /= Result.Index.Stored.Length
               or else (for some Path of Result.Index.Stored =>
@@ -523,7 +669,7 @@ package body Backup.Deltas is
       Source       : Backup.Encryption.Password_Source := Password;
       Zip_Password : Unbounded_String;
       Current      : Unbounded_String := To_Unbounded_String (Archive_Path);
-      Owners       : Layer_Numbers.Map;
+      Places       : Place_Maps.Map;
    begin
       Result := (others => <>);
       Diagnostic := Null_Unbounded_String;
@@ -564,12 +710,14 @@ package body Backup.Deltas is
 
       for Number in reverse Raw.First_Index .. Raw.Last_Index loop
          declare
-            Item       : Raw_Layers.Raw_Layer renames Raw.Constant_Reference (Number).Element.all;
-            New_View   : Entry_Maps.Map := Item.Entries;
-            New_Owners : Layer_Numbers.Map;
+            Item        : Raw_Layers.Raw_Layer renames Raw.Constant_Reference (Number).Element.all;
+            New_View    : Entry_Maps.Map := Item.Entries;
+            New_Places  : Place_Maps.Map;
+            New_Digests : Text_Maps.Map := Item.Index.Digests;
          begin
             for Position in Item.Entries.Iterate loop
-               New_Owners.Insert (Entry_Maps.Key (Position), Number);
+               New_Places.Insert
+                 (Entry_Maps.Key (Position), (Number, To_Unbounded_String (Entry_Maps.Key (Position))));
             end loop;
             for Path of Item.Index.Inherited loop
                if not Result.View.Contains (Path) then
@@ -578,36 +726,225 @@ package body Backup.Deltas is
                   return False;
                end if;
                New_View.Insert (Path, Result.View.Element (Path));
-               New_Owners.Insert (Path, Owners.Element (Path));
+               New_Places.Insert (Path, Places.Element (Path));
+               if Result.Digests.Contains (Path) then
+                  New_Digests.Insert (Path, Result.Digests.Element (Path));
+               end if;
+            end loop;
+            for Position in Item.Index.Copies.Iterate loop
+               declare
+                  Path    : constant String := Copy_Maps.Key (Position);
+                  Copy    : constant Copied_File := Copy_Maps.Element (Position);
+                  Source  : constant String := To_String (Copy.Source);
+                  From    : Entry_Maps.Map renames
+                    Entry_Maps.Map'(if Copy.From_Parent then Result.View else Item.Entries);
+                  Content : Backup.Verify.Verified_Entry;
+               begin
+                  if From.Contains (Source) then
+                     Content := From.Element (Source);
+                  end if;
+                  if Content.Archive_Path = ""
+                    or else Content.Kind /= Backup.Verify.Entry_File
+                    or else Content.Crc32 /= Copy.Crc32
+                    or else Content.Uncompressed_Size /= Copy.Size
+                  then
+                     Diagnostic := Item.Path & " has no content for the copied file " & Path;
+                     return False;
+                  end if;
+                  New_View.Insert (Path, As_Copy (Path, Copy, Content));
+                  New_Places.Insert
+                    (Path,
+                     (if Copy.From_Parent then Places.Element (Source) else (Number, Copy.Source)));
+                  if Copy.From_Parent and then Result.Digests.Contains (Source) then
+                     New_Digests.Insert (Path, Result.Digests.Element (Source));
+                  elsif not Copy.From_Parent and then Item.Index.Digests.Contains (Source) then
+                     New_Digests.Insert (Path, Item.Index.Digests.Element (Source));
+                  end if;
+               end;
             end loop;
             Result.View := New_View;
-            Owners := New_Owners;
+            Result.Digests := New_Digests;
+            Places := New_Places;
          end;
       end loop;
 
       for Item of Raw loop
-         Result.Layers.Append (Layer'(Archive_Path => Item.Path, Owned => <>));
+         Result.Layers.Append (Layer'(Archive_Path => Item.Path, Targets => <>));
       end loop;
-      for Position in Owners.Iterate loop
-         Result.Layers.Reference (Layer_Numbers.Element (Position)).Owned.Insert
-           (Layer_Numbers.Key (Position));
+      for Position in Places.Iterate loop
+         declare
+            Place   : constant Content_Place := Place_Maps.Element (Position);
+            Targets : Target_Maps.Map renames Result.Layers.Reference (Place.Layer).Targets;
+            Where   : Target_Maps.Cursor;
+            Is_New  : Boolean;
+         begin
+            Targets.Insert
+              (To_String (Place.Stored_As), Backup.Verify.Entry_Vectors.Empty_Vector, Where, Is_New);
+            Targets.Reference (Where).Append (Result.View.Element (Place_Maps.Key (Position)));
+         end;
       end loop;
       return True;
    end Load_Chain;
+
+   --  Places the scanned files for an archive with each content stored once.
+   type Placement is record
+      Kept   : Backup.Scanner.Entry_Vectors.Vector;
+      --  Path that holds a content, by SHA-256.
+      Here   : Text_Maps.Map;
+      Parent : Text_Maps.Map;
+   end record;
+
+   --  Record Item in Index as a copy if its content is stored already. Otherwise
+   --  keep it for the archive. Crc and Size are those of the file as just read.
+   --  View is the backup of the parent. Its content must match them too: the file
+   --  may have changed between the two reads, now or when the parent was made.
+   --  Copied is False for an entry that the archive stores.
+   function Place
+     (State  : in out Placement;
+      View   : Entry_Maps.Map;
+      Index  : in out Delta_Index;
+      Item   : Backup.Scanner.Discovered_Entry;
+      Crc    : Unsigned_32;
+      Size   : Unsigned_64;
+      Copied : out Boolean) return Boolean
+   is
+      Path : constant String := Backup.Paths.To_String (Item.Archive_Path);
+   begin
+      Copied := False;
+      if Item.Kind = Backup.Scanner.Entry_File and then Size > 0 then
+         declare
+            Digest : constant String :=
+              Http_Client.Crypto.Digest_File_SHA256_Hex (Backup.Paths.To_String (Item.Source_Path));
+         begin
+            if Digest'Length /= 64 then
+               return False;
+            end if;
+            Copied := State.Here.Contains (Digest)
+              or else (State.Parent.Contains (Digest)
+                       and then View.Element (State.Parent.Element (Digest)).Crc32 = Crc
+                       and then View.Element (State.Parent.Element (Digest)).Uncompressed_Size = Size);
+            if Copied then
+               Index.Copies.Insert
+                 (Path,
+                  (Source      => To_Unbounded_String
+                     (if State.Here.Contains (Digest) then State.Here.Element (Digest)
+                      else State.Parent.Element (Digest)),
+                   From_Parent => not State.Here.Contains (Digest),
+                   Crc32       => Crc,
+                   Size        => Size,
+                   Metadata    => Backup.Zip.Read_File_Metadata (Item.Source_Path),
+                   Hard_Link   => Item.Hard_Link));
+               return True;
+            end if;
+            State.Here.Insert (Digest, Path);
+            Index.Digests.Insert (Path, Digest);
+         end;
+      end if;
+      Index.Stored.Insert (Path);
+      State.Kept.Append (Item);
+      return True;
+   end Place;
+
+   --  Read a scanned file. False when it cannot be read or changed since the scan.
+   function Read_Source
+     (Item       : Backup.Scanner.Discovered_Entry;
+      Crc        : out Unsigned_32;
+      Size       : out Unsigned_64;
+      Diagnostic : out Unbounded_String) return Boolean
+   is
+      Path : constant String := Backup.Paths.To_String (Item.Archive_Path);
+   begin
+      Diagnostic := Null_Unbounded_String;
+      Size := Item.Byte_Size;
+      if Item.Kind = Backup.Scanner.Entry_Symlink then
+         Crc := Backup.Zip.Crc32_Of_Text (Item.Link_Target);
+      elsif Backup.Zip.Analyze_File (Item.Source_Path, Crc, Size) /= Backup.Zip.Write_Ok then
+         Diagnostic := To_Unbounded_String ("could not read source file: " & Path);
+      elsif Size /= Item.Byte_Size then
+         Diagnostic := To_Unbounded_String ("source file changed while it was being read: " & Path);
+      end if;
+      return Length (Diagnostic) = 0;
+   end Read_Source;
+
+   function Select_Distinct
+     (Entries    : in out Backup.Scanner.Entry_Vectors.Vector;
+      Index      : out Delta_Index;
+      Diagnostic : out Unbounded_String)
+      return Boolean
+   is
+      State  : Placement;
+      Crc    : Unsigned_32;
+      Size   : Unsigned_64;
+      Copied : Boolean;
+   begin
+      Index := (Present => True, others => <>);
+      for Item of Entries loop
+         if not Read_Source (Item, Crc, Size, Diagnostic) then
+            return False;
+         elsif not Place (State, Entry_Maps.Empty_Map, Index, Item, Crc, Size, Copied) then
+            Diagnostic := To_Unbounded_String
+              ("could not hash source file: " & Backup.Paths.To_String (Item.Archive_Path));
+            return False;
+         end if;
+      end loop;
+      Entries := State.Kept;
+      return True;
+   end Select_Distinct;
+
+   function Expected_Content (Index : Delta_Index) return Backup.Zip.Content_Maps.Map is
+      Result : Backup.Zip.Content_Maps.Map;
+   begin
+      for Item of Index.Copies loop
+         if not Item.From_Parent then
+            --  Copies of one source had the same digest. If their CRCs differ,
+            --  a file changed in between, and no content can satisfy both.
+            if Result.Contains (To_String (Item.Source))
+              and then Backup.Zip."/="
+                (Result.Element (To_String (Item.Source)), (Item.Crc32, Item.Size))
+            then
+               Result.Replace (To_String (Item.Source), (0, Unsigned_64'Last));
+            else
+               Result.Include (To_String (Item.Source), (Item.Crc32, Item.Size));
+            end if;
+         end if;
+      end loop;
+      return Result;
+   end Expected_Content;
+
+   procedure Append_Copies
+     (Zip_Path : String;
+      Entries  : in out Backup.Verify.Entry_Vectors.Vector)
+   is
+      Index  : Delta_Index;
+      Status : constant Read_Status := Read_Plain_Index (Zip_Path, Index);
+      pragma Unreferenced (Status);
+   begin
+      for Position in Index.Copies.Iterate loop
+         declare
+            Copy : constant Copied_File := Copy_Maps.Element (Position);
+         begin
+            Entries.Append
+              (As_Copy
+                 (Copy_Maps.Key (Position), Copy,
+                  (Crc32 => Copy.Crc32, Uncompressed_Size => Copy.Size, others => <>)));
+         end;
+      end loop;
+   end Append_Copies;
 
    function Select_Changes
      (Parent_Path : String;
       Output_Path : String;
       Password    : Backup.Encryption.Password_Source;
+      Deduplicate : Boolean;
       Entries     : in out Backup.Scanner.Entry_Vectors.Vector;
       Plan        : out Backup.Incremental.Plan;
-      Index_Text  : out Unbounded_String;
+      Index       : out Delta_Index;
       Diagnostic  : out Unbounded_String)
       return Boolean
    is
       Parent : Chain;
-      Index  : Delta_Index;
-      Kept   : Backup.Scanner.Entry_Vectors.Vector;
+      State  : Placement;
+      Copied : Boolean;
       Number : Natural := 0;
 
       function Directory_Of (Path : String) return String is
@@ -626,6 +963,7 @@ package body Backup.Deltas is
          if Prior.Kind /= Backup.Verify.Entry_File
            or else Prior.Uncompressed_Size /= Item.Byte_Size
            or else Prior.Crc32 /= Crc
+           or else Prior.Hard_Link /= Item.Hard_Link
          then
             return False;
          end if;
@@ -644,7 +982,7 @@ package body Backup.Deltas is
       end Unchanged;
    begin
       Plan := (Strategy => Backup.Incremental.Delta_Archive, others => <>);
-      Index_Text := Null_Unbounded_String;
+      Index := (Present => True, others => <>);
       Diagnostic := Null_Unbounded_String;
 
       if Directory_Of (Parent_Path) /= Directory_Of (Output_Path) then
@@ -665,6 +1003,9 @@ package body Backup.Deltas is
          return False;
       end if;
       Index.Depth := Positive (Parent.Layers.Length) + 1;
+      for Position in Parent.Digests.Iterate loop
+         State.Parent.Include (Text_Maps.Element (Position), Text_Maps.Key (Position));
+      end loop;
 
       for Item of Entries loop
          Number := Number + 1;
@@ -687,21 +1028,14 @@ package body Backup.Deltas is
                Current_Index     => Number,
                others            => <>);
          begin
-            if Index.Stored.Contains (Path) or else Index.Inherited.Contains (Path) then
+            if Index.Stored.Contains (Path) or else Index.Inherited.Contains (Path)
+              or else Index.Copies.Contains (Path)
+            then
                Diagnostic := To_Unbounded_String ("duplicate current archive path: " & Path);
                return False;
             end if;
 
-            if Is_Link then
-               Crc := Backup.Zip.Crc32_Of_Text (Item.Link_Target);
-            elsif Backup.Zip.Analyze_File (Item.Source_Path, Crc, Size)
-              /= Backup.Zip.Write_Ok
-            then
-               Diagnostic := To_Unbounded_String ("could not read source file: " & Path);
-               return False;
-            elsif Size /= Item.Byte_Size then
-               Diagnostic := To_Unbounded_String
-                 ("source file changed while it was being read: " & Path);
+            if not Read_Source (Item, Crc, Size, Diagnostic) then
                return False;
             end if;
             Row.Crc32 := Crc;
@@ -715,7 +1049,17 @@ package body Backup.Deltas is
                Row.Decision :=
                  (if Known then Backup.Incremental.Decision_Modified
                   else Backup.Incremental.Decision_Added);
-               if Is_Link then
+               if not Deduplicate then
+                  Index.Stored.Insert (Path);
+                  State.Kept.Append (Item);
+                  Copied := False;
+               elsif not Place (State, Parent.View, Index, Item, Crc, Size, Copied) then
+                  Diagnostic := To_Unbounded_String ("could not hash source file: " & Path);
+                  return False;
+               end if;
+               if Copied then
+                  Row.Compressed_Size := 0;
+               elsif Is_Link then
                   Row.Compressed_Size := Item.Byte_Size;
                elsif not Backup.Metadata.Estimate_Compressed_Size_For_Direct_Metadata
                  (Item.Compression_Method, Item.Source_Path, Size, Row.Compressed_Size)
@@ -724,8 +1068,6 @@ package body Backup.Deltas is
                     ("could not measure the compressed size of " & Path);
                   return False;
                end if;
-               Index.Stored.Insert (Path);
-               Kept.Append (Item);
             end if;
             Backup.Incremental.Append_Item (Plan, Row);
          end;
@@ -736,7 +1078,9 @@ package body Backup.Deltas is
             Path  : constant String := Entry_Maps.Key (Position);
             Prior : constant Backup.Verify.Verified_Entry := Entry_Maps.Element (Position);
          begin
-            if not Index.Stored.Contains (Path) and then not Index.Inherited.Contains (Path) then
+            if not Index.Stored.Contains (Path) and then not Index.Inherited.Contains (Path)
+              and then not Index.Copies.Contains (Path)
+            then
                Backup.Incremental.Append_Item
                  (Plan,
                   (Archive_Path      => Prior.Archive_Path,
@@ -757,8 +1101,8 @@ package body Backup.Deltas is
          end;
       end loop;
 
-      Entries := Kept;
-      Index_Text := Image (Index);
+      Entries := State.Kept;
+
       return True;
    end Select_Changes;
 end Backup.Deltas;

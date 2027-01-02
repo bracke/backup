@@ -1,3 +1,4 @@
+with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Directories;
 with Ada.Exceptions;
 with Ada.Streams;
@@ -360,18 +361,18 @@ package body Backup.Restore is
    is
       Mode_Value : constant Unsigned_32 :=
         Shift_Right (Item.External_Attrs, 16) and 16#0FFF#;
-      Year  : constant GNAT.OS_Lib.Year_Type :=
-        GNAT.OS_Lib.Year_Type (1980 + Shift_Right (Item.Dos_Date, 9));
-      Month : constant GNAT.OS_Lib.Month_Type :=
-        GNAT.OS_Lib.Month_Type ((Shift_Right (Item.Dos_Date, 5) and 16#000F#));
-      Day   : constant GNAT.OS_Lib.Day_Type :=
-        GNAT.OS_Lib.Day_Type (Item.Dos_Date and 16#001F#);
-      Hour  : constant GNAT.OS_Lib.Hour_Type :=
-        GNAT.OS_Lib.Hour_Type (Shift_Right (Item.Dos_Time, 11));
-      Min   : constant GNAT.OS_Lib.Minute_Type :=
-        GNAT.OS_Lib.Minute_Type ((Shift_Right (Item.Dos_Time, 5) and 16#003F#));
-      Sec   : constant GNAT.OS_Lib.Second_Type :=
-        GNAT.OS_Lib.Second_Type ((Item.Dos_Time and 16#001F#) * 2);
+      function Modified return GNAT.OS_Lib.OS_Time is
+        (if Item.Modified > 0 then
+            GNAT.OS_Lib.To_Ada (GNAT.OS_Lib.time_t (Item.Modified))
+         else
+            --  Despite its name this takes local time, as other ZIP tools write it.
+            GNAT.OS_Lib.GM_Time_Of
+              (Year   => GNAT.OS_Lib.Year_Type (1980 + Shift_Right (Item.Dos_Date, 9)),
+               Month  => GNAT.OS_Lib.Month_Type (Shift_Right (Item.Dos_Date, 5) and 16#000F#),
+               Day    => GNAT.OS_Lib.Day_Type (Item.Dos_Date and 16#001F#),
+               Hour   => GNAT.OS_Lib.Hour_Type (Shift_Right (Item.Dos_Time, 11)),
+               Minute => GNAT.OS_Lib.Minute_Type (Shift_Right (Item.Dos_Time, 5) and 16#003F#),
+               Second => GNAT.OS_Lib.Second_Type ((Item.Dos_Time and 16#001F#) * 2)));
    begin
       if Item.Has_Owner then
          Backup.Platform.Apply_Owner (Path, Item.Owner_UID, Item.Owner_GID);
@@ -379,12 +380,13 @@ package body Backup.Restore is
 
       Apply_Xattrs (Path, Item.Xattr_Blob);
 
-      if Mode_Value /= 0 then
+      --  The file type is there too, so this also applies a mode without any permission.
+      if Shift_Right (Item.External_Attrs, 16) /= 0 then
          Backup.Platform.Apply_Mode (Path, Mode_Value);
       end if;
 
       GNAT.OS_Lib.Set_File_Last_Modify_Time_Stamp
-        (Path, GNAT.OS_Lib.GM_Time_Of (Year, Month, Day, Hour, Min, Sec));
+        (Path, Modified);
    exception
       when others =>
          null;
@@ -431,6 +433,106 @@ package body Backup.Restore is
       return Base & Suffix & ".overflow";
    end Unique_Temp_Path;
 
+   --  The files written by this run, by the name of their hard link group: the
+   --  recorded first name, or the file's own name.
+   type Written_File is record
+      Destination : Unbounded_String;
+      Crc32       : Unsigned_32;
+      Size        : Unsigned_64;
+   end record;
+
+   package Written_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type     => String,
+      Element_Type => Written_File);
+
+   function Link_Group (Item : Backup.Verify.Verified_Entry) return String is
+     (To_String
+        (if Length (Item.Hard_Link) > 0 then Item.Hard_Link else Item.Archive_Path));
+
+   --  Make Dest another name of a file that this run wrote. False when there is
+   --  none or the file system has no hard links: the content is then written.
+   function Restore_As_Link
+     (Written : Written_Maps.Map;
+      Item    : Backup.Verify.Verified_Entry;
+      Dest    : String) return Boolean
+   is
+      Position : constant Written_Maps.Cursor := Written.Find (Link_Group (Item));
+   begin
+      if not Written_Maps.Has_Element (Position) then
+         return False;
+      end if;
+      declare
+         First : constant Written_File := Written_Maps.Element (Position);
+      begin
+         if First.Crc32 /= Item.Crc32 or else First.Size /= Item.Uncompressed_Size then
+            return False;
+         end if;
+         Ada.Directories.Create_Path (Parent_Directory (Dest));
+         return Hostkit.Fs.Create_Hard_Link (To_String (First.Destination), Dest);
+      end;
+   end Restore_As_Link;
+
+   --  Writes a file and leaves long runs of zeros as holes, so that a sparse
+   --  file does not grow to its full size on disk.
+   Hole_Size  : constant := 4_096;
+   Zero_Block : constant Stream_Element_Array (1 .. Hole_Size) := [others => 0];
+
+   type Sparse_Writer is record
+      Block : Stream_Element_Array (1 .. 16 * Hole_Size);
+      Used  : Stream_Element_Offset := 0;
+      --  Where Block goes in the file.
+      Start : Ada.Streams.Stream_IO.Positive_Count := 1;
+      --  The file ends in a hole that is not part of its size yet.
+      Open_Hole : Boolean := False;
+   end record;
+
+   procedure Flush (Writer : in out Sparse_Writer; File : File_Type) is
+      First : Stream_Element_Offset := 1;
+      Last  : Stream_Element_Offset;
+   begin
+      while First <= Writer.Used loop
+         Last := Stream_Element_Offset'Min (First + Hole_Size - 1, Writer.Used);
+         Writer.Open_Hole := Writer.Block (First .. Last) = Zero_Block;
+         if not Writer.Open_Hole then
+            --  Write up to the next hole in one call.
+            while Last < Writer.Used
+              and then Writer.Block
+                (Last + 1 .. Stream_Element_Offset'Min (Last + Hole_Size, Writer.Used)) /= Zero_Block
+            loop
+               Last := Stream_Element_Offset'Min (Last + Hole_Size, Writer.Used);
+            end loop;
+            Write (File, Writer.Block (First .. Last),
+                   Writer.Start + Ada.Streams.Stream_IO.Count (First - 1));
+         end if;
+         First := Last + 1;
+      end loop;
+      Writer.Start := Writer.Start + Ada.Streams.Stream_IO.Count (Writer.Used);
+      Writer.Used := 0;
+   end Flush;
+
+   procedure Put (Writer : in out Sparse_Writer; File : File_Type; Bytes : Stream_Element_Array) is
+      Next  : Stream_Element_Offset := Bytes'First;
+      Count : Stream_Element_Offset;
+   begin
+      while Next <= Bytes'Last loop
+         Count := Stream_Element_Offset'Min (Writer.Block'Last - Writer.Used, Bytes'Last - Next + 1);
+         Writer.Block (Writer.Used + 1 .. Writer.Used + Count) := Bytes (Next .. Next + Count - 1);
+         Writer.Used := Writer.Used + Count;
+         Next := Next + Count;
+         if Writer.Used = Writer.Block'Last then
+            Flush (Writer, File);
+         end if;
+      end loop;
+   end Put;
+
+   procedure Finish (Writer : in out Sparse_Writer; File : File_Type) is
+   begin
+      Flush (Writer, File);
+      if Writer.Open_Hole then
+         Write (File, Zero_Block (1 .. 1), Writer.Start - 1);
+      end if;
+   end Finish;
+
    function Selected_For_Restore
      (Config       : Backup.CLI.Configuration;
       Archive_Path : String)
@@ -457,12 +559,31 @@ package body Backup.Restore is
       return True;
    end Selected_For_Restore;
 
-   --  Restore from one archive. With a Layer, restore only the paths it owns
-   --  and ignore the rest. Without one, a delta archive is verified but left
+   --  The files to restore from an archive with the given entries.
+   function Targets_Of
+     (Layer   : access constant Backup.Deltas.Layer;
+      Entries : Backup.Verify.Entry_Vectors.Vector) return Backup.Verify.Entry_Vectors.Vector
+   is
+      Result : Backup.Verify.Entry_Vectors.Vector;
+   begin
+      if Layer = null then
+         return Entries;
+      end if;
+      for Stored of Entries loop
+         if Layer.Targets.Contains (To_String (Stored.Archive_Path)) then
+            Result.Append (Layer.Targets.Element (To_String (Stored.Archive_Path)));
+         end if;
+      end loop;
+      return Result;
+   end Targets_Of;
+
+   --  Restore from one archive. With a Layer, restore only what it lists
+   --  and ignore the rest. Without one, an archive with an index is verified but left
    --  for the caller to restore through its chain: Is_Delta is then True.
    function Extract_One
      (Config     : Backup.CLI.Configuration;
       Layer      : access constant Backup.Deltas.Layer;
+      Written    : in out Written_Maps.Map;
       Is_Delta   : out Boolean;
       Report     : out Restore_Report;
       Diagnostic : out Unbounded_String)
@@ -606,12 +727,8 @@ package body Backup.Restore is
             return Restore_Read_Error;
          end if;
 
-         for Item of Report.Verify.Entries loop
-            if Layer /= null
-              and then not Layer.Owned.Contains (To_String (Item.Archive_Path))
-            then
-               null;
-            elsif Item.Kind /= Backup.Verify.Entry_Manifest
+         for Item of Targets_Of (Layer, Report.Verify.Entries) loop
+            if Item.Kind /= Backup.Verify.Entry_Manifest
               and then not Selected_For_Restore
                 (Config, To_String (Item.Archive_Path))
             then
@@ -819,6 +936,7 @@ package body Backup.Restore is
                      Parent        : constant String := Parent_Directory (Dest);
                      Payload_First : Stream_Element_Offset;
                      Output_File   : File_Type;
+                     Writer        : Sparse_Writer;
                      Computed_Crc  : Unsigned_32 := 0;
                      Computed_Size : Unsigned_64 := 0;
                   begin
@@ -952,7 +1070,10 @@ package body Backup.Restore is
                             Reason       => Null_Unbounded_String));
                      end if;
 
-                     if not Config.Dry_Run and then not Ada.Directories.Exists (Dest) then
+                     if not Config.Dry_Run
+                       and then not Ada.Directories.Exists (Dest)
+                       and then not Restore_As_Link (Written, Item, Dest)
+                     then
                         Ada.Directories.Create_Path (Parent);
                         if not Local_Payload_First (Data, Item, Payload_First) then
                            Diagnostic := To_Unbounded_String
@@ -978,7 +1099,7 @@ package body Backup.Restore is
 
                            procedure Consume (Bytes : Stream_Element_Array) is
                            begin
-                              Write (Output_File, Bytes);
+                              Put (Writer, Output_File, Bytes);
                            end Consume;
 
                            function Fail
@@ -1038,6 +1159,7 @@ package body Backup.Restore is
                                     Restore_Internal_Error);
                            end case;
                         end;
+                        Finish (Writer, Output_File);
                         Close (Output_File);
 
                         if Computed_Size /= Item.Uncompressed_Size
@@ -1053,6 +1175,11 @@ package body Backup.Restore is
                         end if;
 
                         Apply_File_Metadata (Dest, Item);
+                        if not Written.Contains (Link_Group (Item)) then
+                           Written.Insert
+                             (Link_Group (Item),
+                              (To_Unbounded_String (Dest), Item.Crc32, Item.Uncompressed_Size));
+                        end if;
                      end if;
                   exception
                      when Error : others =>
@@ -1097,8 +1224,9 @@ package body Backup.Restore is
       Is_Delta : Boolean;
       Status   : Restore_Status;
       Chain    : Backup.Deltas.Chain;
+      Written  : Written_Maps.Map;
    begin
-      Status := Extract_One (Config, null, Is_Delta, Report, Diagnostic);
+      Status := Extract_One (Config, null, Written, Is_Delta, Report, Diagnostic);
       if Status /= Restore_Ok or else not Is_Delta then
          return Status;
       end if;
@@ -1118,10 +1246,10 @@ package body Backup.Restore is
             Layer_Config : Backup.CLI.Configuration := Config;
             Layer_Report : Restore_Report;
          begin
-            if not Layer.Owned.Is_Empty then
+            if not Layer.Targets.Is_Empty then
                Layer_Config.Output_Path := Layer.Archive_Path;
                Status := Extract_One
-                 (Layer_Config, Layer'Access, Is_Delta, Layer_Report, Diagnostic);
+                 (Layer_Config, Layer'Access, Written, Is_Delta, Layer_Report, Diagnostic);
                Report.Items.Append (Layer_Report.Items);
                Report.Status := Status;
                if Status /= Restore_Ok then

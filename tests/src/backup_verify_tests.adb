@@ -91,7 +91,8 @@ procedure Backup_Verify_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => Null_Unbounded_String);
+         Content      => Null_Unbounded_String,
+         Hard_Link    => Null_Unbounded_String);
    end Make_Entry;
 
    function Make_Symlink
@@ -114,7 +115,8 @@ procedure Backup_Verify_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => To_Unbounded_String (Target));
+         Content      => To_Unbounded_String (Target),
+         Hard_Link    => Null_Unbounded_String);
    end Make_Symlink;
 
    function Make_Generated
@@ -137,7 +139,8 @@ procedure Backup_Verify_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => To_Unbounded_String (Content));
+         Content      => To_Unbounded_String (Content),
+         Hard_Link    => Null_Unbounded_String);
    end Make_Generated;
 
    function Args
@@ -1658,12 +1661,14 @@ begin
           Local_Offset      => 1,
           Dos_Time          => 0,
           Dos_Date          => 33,
+          Modified          => 0,
           External_Attrs    => 16#A1FF_0000#,
           Has_Owner         => False,
           Owner_UID         => 0,
           Owner_GID         => 0,
           Xattr_Blob        => Null_Unbounded_String,
-          Link_Target       => To_Unbounded_String (Target)));
+          Link_Target       => To_Unbounded_String (Target),
+          Hard_Link         => Null_Unbounded_String));
       Backup.Verify.Build_JSON_Report (Report, Text);
       Check (Index (Text, Needle) /= 0,
              "verify JSON escapes low control characters deterministically");

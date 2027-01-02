@@ -442,6 +442,7 @@ package body Backup.Jobs is
          Incremental_From_Archive => Null_Unbounded_String,
          Incremental_From_Manifest => Null_Unbounded_String,
          Incremental_Delta => False,
+         Deduplicate => False,
          Full_Every => 0,
          Encrypt  => False,
          Password => (Kind => Backup.Encryption.Password_None,
@@ -606,6 +607,11 @@ package body Backup.Jobs is
             return False;
          end if;
          Job.Incremental_Delta := Flag;
+      elsif Key = "dedup" then
+         if not Parse_Boolean (Value, Flag, Diagnostic, Key) then
+            return False;
+         end if;
+         Job.Deduplicate := Flag;
       elsif Key = "full_every" then
          Count := Backup.Jobs_Syntax.Parse_Natural_Text (Value);
          if not Count.Valid or else Count.Value = 0 then
@@ -1040,6 +1046,16 @@ package body Backup.Jobs is
          return Job_Malformed;
       end if;
 
+      if Job.Deduplicate
+        and then not Job.Incremental_Delta
+        and then (Length (Job.Incremental_From_Archive) > 0
+                  or else Length (Job.Incremental_From_Manifest) > 0)
+      then
+         Diagnostic := To_Unbounded_String
+           ("dedup=true with incremental_from also requires incremental_delta=true");
+         return Job_Malformed;
+      end if;
+
       if Job.Full_Every > 0
         and then (not Job.Incremental_Delta
                   or else Length (Job.Incremental_From_Archive) > 0)
@@ -1313,6 +1329,7 @@ package body Backup.Jobs is
          Ada.Text_IO.Put_Line (File, "max_total_size=");
          Ada.Text_IO.Put_Line (File, "incremental_from=");
          Ada.Text_IO.Put_Line (File, "incremental_delta=false");
+         Ada.Text_IO.Put_Line (File, "dedup=false");
          Ada.Text_IO.Put_Line (File, "encrypt=false");
          Ada.Text_IO.Put_Line (File, "verify_after=true");
          Ada.Text_IO.Put_Line (File, "retention_after=false");
@@ -1403,6 +1420,7 @@ package body Backup.Jobs is
          Incremental_From_Archive  => Job.Incremental_From_Archive,
          Incremental_From_Manifest => Job.Incremental_From_Manifest,
          Incremental_Delta => Job.Incremental_Delta,
+         Deduplicate => Job.Deduplicate,
          Compression    => Job.Compression,
          Compression_Set => True,
          Symlinks       => Job.Symlinks,

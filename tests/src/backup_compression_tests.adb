@@ -61,7 +61,8 @@ procedure Backup_Compression_Tests is
           Has_Prepared_Payload  => False,
           Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
           Prepared_Compressed_Size => 0,
-          Link_Target           => Ada.Strings.Unbounded.Null_Unbounded_String));
+          Link_Target           => Ada.Strings.Unbounded.Null_Unbounded_String,
+           Hard_Link             => Ada.Strings.Unbounded.Null_Unbounded_String));
    end Append_Entry;
 
    Entries : Backup.Scanner.Entry_Vectors.Vector;

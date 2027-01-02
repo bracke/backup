@@ -2,6 +2,7 @@ with Backup_Test_Temp;
 with Ada.Calendar;
 with Ada.Command_Line;
 with Ada.Directories;
+with Ada.Environment_Variables;
 with Ada.Streams;
 with Ada.Streams.Stream_IO;
 with Ada.Strings.Unbounded;
@@ -9,6 +10,9 @@ with Ada.Text_IO;
 with Interfaces;
 
 with GNAT.OS_Lib;
+
+with Hostkit.Fs;
+with Hostkit.Metadata;
 
 with Backup.CLI;
 with Backup.Deltas;
@@ -22,16 +26,18 @@ with Backup.Zip;
 
 procedure Backup_Incremental_Tests is
    use Ada.Strings.Unbounded;
+   use type Ada.Directories.File_Size;
    use Interfaces;
    use type Ada.Streams.Stream_Element_Offset;
    use type Backup.Deltas.Read_Status;
+   use type Backup.Paths.Validation_Status;
+   use type GNAT.OS_Lib.OS_Time;
    use type Backup.Workflow.Execution_Status;
-   use type Ada.Directories.File_Size;
+
    use type Backup.Incremental.Plan_Status;
    use type Backup.Incremental.Decision_Kind;
    use type Backup.Zip.Write_Result;
    use type Backup.Manifest.Build_Result;
-   use type Backup.Paths.Validation_Status;
 
    Failures : Natural := 0;
 
@@ -114,7 +120,8 @@ procedure Backup_Incremental_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Link_Target           => Null_Unbounded_String);
+         Link_Target           => Null_Unbounded_String,
+         Hard_Link             => Null_Unbounded_String);
    end Scan_File;
 
    function Scan_Symlink
@@ -135,7 +142,8 @@ procedure Backup_Incremental_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Link_Target           => To_Unbounded_String (Target));
+         Link_Target           => To_Unbounded_String (Target),
+         Hard_Link             => Null_Unbounded_String);
    end Scan_Symlink;
 
    function Zip_File
@@ -155,7 +163,8 @@ procedure Backup_Incremental_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => Null_Unbounded_String);
+         Content      => Null_Unbounded_String,
+         Hard_Link    => Null_Unbounded_String);
    end Zip_File;
 
    function Find_Decision
@@ -1047,6 +1056,36 @@ procedure Backup_Incremental_Tests is
          "no duplicate skipped path added");
    end Test_Prior_Path_Now_Skipped_Supersedes_Removed;
 
+   Message : Unbounded_String;
+
+   type Arguments is array (Positive range <>) of Unbounded_String;
+
+   function "+" (Text : String) return Unbounded_String renames To_Unbounded_String;
+
+   function Run (Items : Arguments) return Boolean is
+      List   : Backup.CLI.String_Vectors.Vector;
+      Config : Backup.CLI.Configuration;
+   begin
+      for Item of Items loop
+         List.Append (To_String (Item));
+      end loop;
+      return Backup.CLI.Parse (List, Config, Message)
+        and then Backup.Workflow.Execute (Config, Message) = Backup.Workflow.Execution_Ok;
+   end Run;
+
+   function Read_Text (Path : String) return String is
+      File : Ada.Streams.Stream_IO.File_Type;
+   begin
+      if not Ada.Directories.Exists (Path) then
+         return "<missing>";
+      end if;
+      Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path);
+      return Result : String (1 .. Natural (Ada.Directories.Size (Path))) do
+         String'Read (Ada.Streams.Stream_IO.Stream (File), Result);
+         Ada.Streams.Stream_IO.Close (File);
+      end return;
+   end Read_Text;
+
    procedure Test_Delta_Chain is
       Dir      : constant String := Root & "/delta";
       Source   : constant String := Dir & "/src";
@@ -1055,35 +1094,6 @@ procedure Backup_Incremental_Tests is
       Second   : constant String := Dir & "/second.zip";
       Secret   : constant String := Dir & "/password.txt";
       Big      : constant String (1 .. 50_000) := [others => 'B'];
-      Message  : Unbounded_String;
-
-      type Arguments is array (Positive range <>) of Unbounded_String;
-
-      function "+" (Text : String) return Unbounded_String renames To_Unbounded_String;
-
-      function Run (Items : Arguments) return Boolean is
-         List   : Backup.CLI.String_Vectors.Vector;
-         Config : Backup.CLI.Configuration;
-      begin
-         for Item of Items loop
-            List.Append (To_String (Item));
-         end loop;
-         return Backup.CLI.Parse (List, Config, Message)
-           and then Backup.Workflow.Execute (Config, Message) = Backup.Workflow.Execution_Ok;
-      end Run;
-
-      function Read_Text (Path : String) return String is
-         File : Ada.Streams.Stream_IO.File_Type;
-      begin
-         if not Ada.Directories.Exists (Path) then
-            return "<missing>";
-         end if;
-         Ada.Streams.Stream_IO.Open (File, Ada.Streams.Stream_IO.In_File, Path);
-         return Result : String (1 .. Natural (Ada.Directories.Size (Path))) do
-            String'Read (Ada.Streams.Stream_IO.Stream (File), Result);
-            Ada.Streams.Stream_IO.Close (File);
-         end return;
-      end Read_Text;
 
       procedure Check_Restored (Output : String) is
       begin
@@ -1199,6 +1209,286 @@ procedure Backup_Incremental_Tests is
       end;
    end Test_Delta_Chain;
 
+   procedure Test_Links_Copies_And_Holes is
+      Dir     : constant String := Root & "/copies";
+      Source  : constant String := Dir & "/src";
+      Full    : constant String := Dir & "/full.zip";
+      Renamed : constant String := Dir & "/renamed.zip";
+      Third   : constant String := Dir & "/third.zip";
+      Secret  : constant String := Dir & "/password.txt";
+      Body_A  : constant String (1 .. 40_000) := [for I in 1 .. 40_000 => Character'Val (I * I mod 251)];
+      Holes   : constant String :=
+        "start" & [1 .. 200_000 => ASCII.NUL] & "middle" & [1 .. 70_000 => ASCII.NUL];
+      Stamp   : constant GNAT.OS_Lib.OS_Time := GNAT.OS_Lib.GM_Time_Of (2020, 2, 2, 2, 2, 2);
+
+      function Same_File (Left, Right : String) return Boolean renames Hostkit.Metadata.Same_File;
+
+      function Time_Of (Path : String) return GNAT.OS_Lib.OS_Time renames GNAT.OS_Lib.File_Time_Stamp;
+
+      procedure Write_Index_Archive (Path, Text : String) is
+         Files   : Backup.Zip.Source_Entry_Vectors.Vector;
+         Name    : Backup.Paths.Archive_Path;
+      begin
+         for Generated in 1 .. 2 loop
+            Check
+              (Backup.Paths.Make_Archive_Path
+                 ((if Generated = 1 then Backup.Deltas.Index_Path else "stored.txt"), Name) = Backup.Paths.Valid,
+               "test archive path");
+            Files.Append
+              (Backup.Zip.Source_Entry'
+                 (Source_Path  => Backup.Paths.Normalize_File_System_Path (""),
+                  Archive_Path => Name,
+                  Kind         => Backup.Zip.Source_Generated,
+                  Generated    => True,
+                  Content      => To_Unbounded_String (if Generated = 1 then Text else "content"),
+                  others       => <>));
+         end loop;
+         Check (Backup.Zip.Create_Archive (Path, Files) = Backup.Zip.Write_Ok, "test archive is written");
+      end Write_Index_Archive;
+
+      procedure Check_Copies (Output : String) is
+      begin
+         Check
+           (Read_Text (Output & "/src/a.bin") = Body_A
+            and then Read_Text (Output & "/src/b.bin") = Body_A
+            and then Read_Text (Output & "/src/sub/copy.bin") = Body_A
+            and then Read_Text (Output & "/src/empty1") = ""
+            and then Read_Text (Output & "/src/empty2") = "",
+            "every copy is restored to " & Output);
+         Check (Same_File (Output & "/src/a.bin", Output & "/src/b.bin"), "hard link is restored in " & Output);
+         Check
+           (not Same_File (Output & "/src/a.bin", Output & "/src/sub/copy.bin")
+            and then not Same_File (Output & "/src/empty1", Output & "/src/empty2"),
+            "separate files stay separate in " & Output);
+         Check (Read_Text (Output & "/src/holes.bin") = Holes, "file with holes is restored in " & Output);
+         Check (Time_Of (Output & "/src/a.bin") /= Time_Of (Output & "/src/sub/copy.bin"),
+                "a copy keeps its own time in " & Output);
+      end Check_Copies;
+   begin
+      Ada.Directories.Create_Path (Source & "/sub");
+      Write_Text (Secret, "correct horse");
+      Write_Text (Source & "/a.bin", Body_A);
+      Check (Hostkit.Fs.Create_Hard_Link (Source & "/a.bin", Source & "/b.bin"), "test hard link");
+      Write_Text (Source & "/sub/copy.bin", Body_A);
+      GNAT.OS_Lib.Set_File_Last_Modify_Time_Stamp (Source & "/sub/copy.bin", Stamp);
+      Write_Text (Source & "/empty1", "");
+      Write_Text (Source & "/empty2", "");
+      Write_Text (Source & "/holes.bin", Holes);
+
+      --  An ordinary archive holds the content of every name.
+      Check (Run ([+"--compression=store", +(Dir & "/plain.zip"), +Source]), "plain archive: " & To_String (Message));
+      Check (Ada.Directories.Size (Dir & "/plain.zip") > 390_000, "plain archive holds every copy");
+      Check (Run ([+"--extract", +(Dir & "/plain.zip"), +"--output-dir", +(Dir & "/plain")]),
+             "plain archive restores: " & To_String (Message));
+      Check_Copies (Dir & "/plain");
+      Check
+        (Run ([+"--extract", +(Dir & "/plain.zip"), +"--output-dir", +(Dir & "/one"), +"--only", +"src/b.bin"])
+         and then Read_Text (Dir & "/one/src/b.bin") = Body_A
+         and then not Ada.Directories.Exists (Dir & "/one/src/a.bin"),
+         "a hard link is restored without its first name");
+
+      Check
+        (Run ([+"--compression=store", +"--dedup", +"--manifest", +"--list-json", +Full, +Source]),
+         "deduplicated archive: " & To_String (Message));
+      Check
+        (Contains (Message, "{""archive_path"": ""src/b.bin"", ""same_content_as"": ""src/a.bin"""),
+         "report names the duplicates: " & To_String (Message));
+      Check (Ada.Directories.Size (Full) < 325_000, "deduplicated archive holds the content once");
+      Check (Run ([+"--verify", +Full]), "deduplicated archive verifies: " & To_String (Message));
+      Check (Run ([+"--list", +Full]) and then Contains (Message, "src/sub/copy.bin"), "listing has the copies");
+      Check (Run ([+"--extract", +Full, +"--output-dir", +(Dir & "/full")]),
+             "deduplicated archive restores: " & To_String (Message));
+      Check_Copies (Dir & "/full");
+      Check
+        (Run ([+"--extract", +Full, +"--output-dir", +(Dir & "/two"), +"--only", +"src/sub/copy.bin"])
+         and then Read_Text (Dir & "/two/src/sub/copy.bin") = Body_A
+         and then not Ada.Directories.Exists (Dir & "/two/src/a.bin"),
+         "a copy is restored without its source");
+
+      --  A renamed file needs no new content, and neither does a later copy of it.
+      Ada.Directories.Rename (Source & "/holes.bin", Source & "/moved.bin");
+      Check
+        (Run ([+"--compression=store", +"--dedup", +"--incremental-from", +Full, +"--incremental-delta",
+               +Renamed, +Source]),
+         "delta after a rename: " & To_String (Message));
+      Check (Ada.Directories.Size (Renamed) < 5_000, "a renamed file is not stored again");
+      Write_Text (Source & "/again.bin", Holes);
+      Ada.Directories.Delete_File (Source & "/a.bin");
+      Check
+        (Run ([+"--compression=store", +"--dedup", +"--incremental-from", +Renamed, +"--incremental-delta",
+               +Third, +Source]),
+         "delta with a copy of a copy: " & To_String (Message));
+      Check (Ada.Directories.Size (Third) < 5_000, "content from two archives back is not stored again");
+      Check (Run ([+"--verify", +Third]), "chain with copies verifies: " & To_String (Message));
+      Check (Run ([+"--extract", +Third, +"--output-dir", +(Dir & "/third")]),
+             "chain with copies restores: " & To_String (Message));
+      Check
+        (Read_Text (Dir & "/third/src/moved.bin") = Holes
+         and then Read_Text (Dir & "/third/src/again.bin") = Holes
+         and then Read_Text (Dir & "/third/src/b.bin") = Body_A
+         and then Read_Text (Dir & "/third/src/sub/copy.bin") = Body_A
+         and then not Ada.Directories.Exists (Dir & "/third/src/a.bin")
+         and then not Ada.Directories.Exists (Dir & "/third/src/holes.bin"),
+         "chain with copies restores the newest state");
+      Check
+        (Run ([+"--compression=store", +"--incremental-from", +Third, +"--incremental-delta",
+               +(Dir & "/fourth.zip"), +Source])
+         and then Run ([+"--extract", +(Dir & "/fourth.zip"), +"--output-dir", +(Dir & "/fourth")])
+         and then Read_Text (Dir & "/fourth/src/again.bin") = Holes,
+         "a delta without --dedup continues the chain: " & To_String (Message));
+
+      Check
+        (Run ([+"--dedup", +"--encrypt", +"--password-file", +Secret, +(Dir & "/locked.zip"), +Source])
+         and then Run ([+"--verify", +(Dir & "/locked.zip"), +"--password-file", +Secret])
+         and then Run ([+"--extract", +(Dir & "/locked.zip"), +"--password-file", +Secret,
+                        +"--output-dir", +(Dir & "/locked")])
+         and then Read_Text (Dir & "/locked/src/sub/copy.bin") = Body_A,
+         "encrypted deduplicated archive: " & To_String (Message));
+
+      Check
+        (not Run ([+"--incremental-from", +Full, +(Dir & "/x.zip"), +Source])
+         and then Contains (Message, "is deduplicated"),
+         "ordinary incremental plan against a deduplicated archive is refused");
+      Check
+        (not Run ([+"--dedup", +"--incremental-from", +Full, +(Dir & "/x.zip"), +Source])
+         and then not Run ([+"--dedup", +"--verify", +Full]),
+         "--dedup is refused where it has no effect");
+
+      declare
+         Files    : Backup.Zip.Source_Entry_Vectors.Vector;
+         Expected : Backup.Zip.Content_Maps.Map;
+         Name     : Backup.Paths.Archive_Path;
+      begin
+         Check (Backup.Paths.Make_Archive_Path ("b.bin", Name) = Backup.Paths.Valid, "changed source path");
+         Files.Append
+           (Backup.Zip.Source_Entry'
+              (Source_Path  => Backup.Paths.Normalize_File_System_Path (Source & "/b.bin"),
+               Archive_Path => Name,
+               others       => <>));
+         Expected.Insert ("b.bin", (Crc32 => 1, Size => Body_A'Length));
+         Check
+           (Backup.Zip.Create_Archive (Dir & "/changed.zip", Files, Expected) = Backup.Zip.Write_Source_Changed,
+            "a source that changed after it was matched stops the archive");
+      end;
+
+      declare
+         Head : constant String :=
+           "backup-delta-v2" & ASCII.LF & "no-parent" & ASCII.LF & "stored stored.txt" & ASCII.LF;
+         Tail : constant String :=
+           "metadata 0 33 0 0 0 0 0" & ASCII.LF & "xattrs=" & ASCII.LF & "link=" & ASCII.LF & "end" & ASCII.LF;
+         Bad  : constant String := Dir & "/bad.zip";
+
+         procedure Refused (Text, Why, Name : String) is
+         begin
+            Write_Index_Archive (Bad, Text);
+            Check
+              (not Run ([+"--verify", +Bad]) and then Contains (Message, Why),
+               Name & ": " & To_String (Message));
+            Check
+              (not Run ([+"--extract", +Bad, +"--output-dir", +(Dir & "/bad")])
+               and then not Ada.Directories.Exists (Dir & "/bad"),
+               Name & " restores nothing");
+         end Refused;
+      begin
+         Refused (Head & "copy c" & ASCII.LF & "from-stored other" & ASCII.LF & "content 1 7" & ASCII.LF & Tail,
+                  "copy without a source", "copy of a missing entry");
+         Refused (Head & "copy c" & ASCII.LF & "from-parent stored.txt" & ASCII.LF & "content 1 7" & ASCII.LF & Tail,
+                  "copy without a source", "copy from a missing parent");
+         Refused (Head & "copy c" & ASCII.LF & "from-stored stored.txt" & ASCII.LF & "content 1 7" & ASCII.LF & Tail,
+                  "no content for the copied file", "copy with another checksum");
+         Refused (Head & "copy ../c" & ASCII.LF & "from-stored stored.txt" & ASCII.LF & "content 1 7" & ASCII.LF
+                  & Tail, "bad path", "copy outside the output directory");
+         Refused (Head & "copy c" & ASCII.LF & "from-stored stored.txt" & ASCII.LF & "content 1" & ASCII.LF & Tail,
+                  "bad number", "short number list");
+
+         --  The parent claims that stored.txt has the SHA-256 of "abc".
+         Write_Index_Archive
+           (Dir & "/wrong.zip",
+            Head & "digest ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad stored.txt"
+            & ASCII.LF & "end" & ASCII.LF);
+         Write_Text (Dir & "/abc", "abc");
+         Check
+           (Run ([+"--dedup", +"--incremental-from", +(Dir & "/wrong.zip"), +"--incremental-delta",
+                  +(Dir & "/right.zip"), +(Dir & "/abc")])
+            and then Run ([+"--extract", +(Dir & "/right.zip"), +"--output-dir", +(Dir & "/right")])
+            and then Read_Text (Dir & "/right/abc") = "abc",
+            "content that the parent does not really hold is stored: " & To_String (Message));
+      end;
+   end Test_Links_Copies_And_Holes;
+
+   procedure Test_Times_And_Modes is
+      Dir    : constant String := Root & "/times";
+      Source : constant String := Dir & "/src";
+      Winter : constant GNAT.OS_Lib.OS_Time := GNAT.OS_Lib.To_Ada (1_610_708_646);
+      Summer : constant GNAT.OS_Lib.OS_Time := GNAT.OS_Lib.To_Ada (1_626_343_446);
+      Modes  : constant array (1 .. 5) of Natural := [8#664#, 8#600#, 8#440#, 8#711#, 8#644#];
+      Native : constant Boolean := Hostkit.Metadata.Mode_Bits_Are_Native;
+      Had_Zone : constant Boolean := Ada.Environment_Variables.Exists ("TZ");
+      Old_Zone : constant String := (if Had_Zone then Ada.Environment_Variables.Value ("TZ") else "");
+
+      function Name (Mode : Positive) return String is
+        ("/file" & Character'Val (Character'Pos ('0') + Mode));
+
+      function Mode_Of (Path : String) return Natural is
+         Available : Boolean;
+      begin
+         return Hostkit.Metadata.File_Permission_Bits (Path, Available);
+      end Mode_Of;
+
+      procedure Check_Restored (Archive, Output : String) is
+      begin
+         Check (Run ([+"--extract", +Archive, +"--output-dir", +Output]),
+                "restore of times and modes: " & To_String (Message));
+         for I in Modes'Range loop
+            Check
+              (GNAT.OS_Lib.File_Time_Stamp (Output & "/src" & Name (I)) = (if I mod 2 = 0 then Winter else Summer),
+               "modification time of" & I'Image & " in " & Output);
+            Check (not Native or else Mode_Of (Output & "/src" & Name (I)) = Modes (I),
+                   "mode of" & I'Image & " in " & Output & ":" & Mode_Of (Output & "/src" & Name (I))'Image);
+         end loop;
+      end Check_Restored;
+   begin
+      Ada.Directories.Create_Path (Source);
+      for I in Modes'Range loop
+         --  Two equal files, so that deduplication also has a copy to restore.
+         Write_Text (Source & Name (I), (if I <= 2 then "same" else "file" & I'Image));
+         GNAT.OS_Lib.Set_File_Last_Modify_Time_Stamp
+           (Source & Name (I), (if I mod 2 = 0 then Winter else Summer));
+         Check (not Native or else Hostkit.Metadata.Set_Permissions (Source & Name (I), Modes (I)), "test mode");
+      end loop;
+
+      --  A zone far from UTC shows a time that is read or written as local.
+      Ada.Environment_Variables.Set ("TZ", "XYZ-5");
+      Check (Run ([+(Dir & "/full.zip"), +Source]), "archive of times and modes: " & To_String (Message));
+      Check_Restored (Dir & "/full.zip", Dir & "/full");
+      Check (Run ([+"--dedup", +(Dir & "/dedup.zip"), +Source]), "deduplicated times: " & To_String (Message));
+      Check_Restored (Dir & "/dedup.zip", Dir & "/dedup");
+      Ada.Environment_Variables.Set ("TZ", "ABC+7");
+      Check_Restored (Dir & "/full.zip", Dir & "/other-zone");
+
+      --  Archives of earlier versions have only the DOS time, in UTC. On hosts
+      --  without owners nothing tells them from those of other tools.
+      if Native then
+         declare
+            Text : String := Read_Text (Dir & "/full.zip");
+         begin
+            for I in Text'First .. Text'Last - 4 loop
+               if Text (I .. I + 4) = "UT" & ASCII.ENQ & ASCII.NUL & ASCII.SOH then
+                  Text (I) := 'X';
+               end if;
+            end loop;
+            Write_Text (Dir & "/old.zip", Text);
+         end;
+         Check_Restored (Dir & "/old.zip", Dir & "/old");
+      end if;
+
+      if Had_Zone then
+         Ada.Environment_Variables.Set ("TZ", Old_Zone);
+      else
+         Ada.Environment_Variables.Clear ("TZ");
+      end if;
+   end Test_Times_And_Modes;
+
 begin
    Ensure_Clean_Root;
    Test_Archive_Planning;
@@ -1207,6 +1497,8 @@ begin
    Test_Skipped_Report_Planning;
    Test_Prior_Path_Now_Skipped_Supersedes_Removed;
    Test_Delta_Chain;
+   Test_Links_Copies_And_Holes;
+   Test_Times_And_Modes;
 
    if Failures = 0 then
       Ada.Text_IO.Put_Line ("backup incremental tests passed");

@@ -104,7 +104,8 @@ procedure Backup_Catalog_Tests is
           Has_Prepared_Payload  => False,
           Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
           Prepared_Compressed_Size => 0,
-          Content      => Null_Unbounded_String));
+          Content      => Null_Unbounded_String,
+           Hard_Link    => Null_Unbounded_String));
       return Backup.Zip.Create_Archive (Archive_Path, Entries) =
         Backup.Zip.Write_Ok;
    end Make_Archive;
@@ -367,7 +368,8 @@ begin
           Has_Prepared_Payload  => False,
           Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
           Prepared_Compressed_Size => 0,
-          Link_Target           => Null_Unbounded_String));
+          Link_Target           => Null_Unbounded_String,
+           Hard_Link             => Null_Unbounded_String));
    end;
 
    Status := Backup.Catalog.Attach_Run_Metadata

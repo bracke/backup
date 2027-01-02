@@ -142,10 +142,12 @@ begin
    Option ("--create-job", File_Name);
    Option ("--run-job", File_Name);
    Option ("--job", File_Name);
+   Option ("--job-schedule", Choice, "Job schedule", "preview install status remove");
    Option ("--retention-policy", Choice, "Retention policy", "count: daily: weekly: monthly: tiered:");
    Option ("--incremental-from", File_Name);
    Option ("--incremental-from-manifest", File_Name);
    Option ("--incremental-delta");
+   Option ("--dedup");
    Option ("--json-errors");
    Option ("--pcloud-oauth-url");
    Option ("--pcloud-oauth-token");

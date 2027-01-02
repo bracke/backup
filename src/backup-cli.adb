@@ -16,6 +16,7 @@ with Hostkit.Descriptors;
 with Backup.Proton_Secret;
 with Backup.Proton_CLI;
 with Backup.Proton_Trees;
+with Backup.Job_Schedules;
 with Backup.Proton_Services;
 
 with Backup.Catalog;
@@ -1425,6 +1426,23 @@ package body Backup.CLI is
          return False;
       end if;
 
+      if Config.Deduplicate then
+         if Config.Verify or else Config.Extract or else Config.List_Archive
+           or else Config.Restore_Remote or else Catalog_Command
+           or else Config.Run_Job or else Config.Create_Job
+         then
+            Diagnostic := To_Unbounded_String
+              ("--dedup can only be used when creating an archive; use dedup=true in a job file");
+            return False;
+         elsif Length (Config.Incremental_From_Manifest) > 0
+           or else (Length (Config.Incremental_From_Archive) > 0 and then not Config.Incremental_Delta)
+         then
+            Diagnostic := To_Unbounded_String
+              ("--dedup with --incremental-from also requires --incremental-delta");
+            return False;
+         end if;
+      end if;
+
       if Catalog_Command then
          if Length (Config.Catalog_File) = 0 then
             Diagnostic := To_Unbounded_String
@@ -2177,6 +2195,7 @@ package body Backup.CLI is
                  Incremental_From_Archive  => Null_Unbounded_String,
                  Incremental_From_Manifest => Null_Unbounded_String,
                  Incremental_Delta => False,
+                 Deduplicate => False,
                  Compression    => Compression_Auto,
                  Compression_Set => False,
                  Symlinks       => Symlinks_Skip,
@@ -2579,6 +2598,8 @@ package body Backup.CLI is
                     (Arg (Arg'First + 19 .. Arg'Last)));
             elsif Arg = "--incremental-delta" then
                Config.Incremental_Delta := True;
+            elsif Arg = "--dedup" then
+               Config.Deduplicate := True;
             elsif Arg = "--incremental-from-manifest" then
                if not Consume_Value
                  (Arguments, Index, "--incremental-from-manifest",
@@ -3448,6 +3469,13 @@ package body Backup.CLI is
         (Arguments.Last_Index = 2 or else (Arguments.Last_Index = 3 and then Arguments.Last_Element = "--advanced"))
       then
          return (if Proton_Services.Run (Arguments.Element (2), Advanced => Arguments.Last_Index = 3)
+                 then Success else Failure);
+      elsif not Arguments.Is_Empty and then Arguments.First_Element = "--job-schedule" then
+         if Arguments.Last_Index /= 3 then
+            Emit_Error ("--job-schedule requires COMMAND and JOB_FILE", Wants_JSON_Errors (Arguments));
+            return Failure;
+         end if;
+         return (if Backup.Job_Schedules.Run (Arguments.Element (2), Arguments.Element (3))
                  then Success else Failure);
       elsif Arguments.Last_Index = 2 and then Arguments.First_Element in "--sync-pause" | "--sync-resume" then
          if Proton_Trees.Pause (Arguments.Element (2), Arguments.First_Element = "--sync-pause") then

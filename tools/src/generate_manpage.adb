@@ -89,12 +89,20 @@ procedure Generate_Manpage is
       ".B --create-job FILE, --run-job FILE, --job FILE" & ASCII.LF &
       "Create or run persisted key=value backup job files." & ASCII.LF &
       ".TP" & ASCII.LF &
+      ".B --job-schedule COMMAND JOB_FILE" & ASCII.LF &
+      "Run a job file on the schedule that its schedule= key names. COMMAND is preview, install, status or remove. "
+        & "Install registers a systemd user timer, a macOS launch agent or a Windows scheduled task." & ASCII.LF &
+      ".TP" & ASCII.LF &
       ".B --retention-policy POLICY" & ASCII.LF &
       "Override the job retention policy for one run. Supported policy families are count, daily, weekly, monthly, "
         & "and tiered." & ASCII.LF &
       ".TP" & ASCII.LF &
       ".B --incremental-from ARCHIVE, --incremental-from-manifest FILE" & ASCII.LF &
       "Plan an incremental archive from a previous archive or manifest." & ASCII.LF &
+      ".TP" & ASCII.LF &
+      ".B --dedup" & ASCII.LF &
+      "Store files with equal content once. Only backup can restore the copies. With --incremental-delta, files "
+        & "that the parent archives hold under another name are not stored again." & ASCII.LF &
       ".TP" & ASCII.LF &
       ".B --incremental-delta" & ASCII.LF &
       "With --incremental-from, store only changes. Keep the new archive in the same directory as its parents: "

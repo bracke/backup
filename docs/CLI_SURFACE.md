@@ -18,6 +18,7 @@ See [Proton Drive operations](PROTON_OPERATIONS.md) for worked examples, option 
 | `remote-restore` | `--restore-remote --remote URL` | `LOCAL.zip` | downloads a remote archive to a local path |
 | `catalog` | `--catalog FILE plus catalog command` | `none` | requires exactly one catalog command and no one-shot backup options |
 | `job` | `--run-job FILE or --create-job FILE` | `none` | job management commands are mutually exclusive with one-shot backup options |
+| `job-schedule` | `--job-schedule COMMAND JOB_FILE` | `none` | previews, installs, shows or removes a systemd user timer, macOS launch agent or Windows task for the schedule in a job file |
 | `pcloud-oauth` | `--pcloud-oauth-url CLIENT_ID REDIRECT_URI` | `none` | prints a pCloud OAuth authorization URL and exits |
 | `pcloud-token` | `--pcloud-oauth-token CLIENT_ID CLIENT_SECRET CODE REDIRECT_URI [API_BASE]` | `none` | exchanges a pCloud OAuth authorization code, prints token JSON and config hints, and exits |
 | `proton-drive-login` | `--proton-drive-login [SESSION_FILE USER_ADDRESS USERNAME PASSWORD_PROOF [MFA_CODE] [SESSION_LABEL] [APP_VERSION] [API_BASE]]` | `none` | opens Proton browser login with no arguments or updates a configured provider session |
@@ -127,11 +128,13 @@ See [Proton Drive operations](PROTON_OPERATIONS.md) for worked examples, option 
 | `--remote-resume` | `none` |  | Resume remote transfer |
 | `--create-job` | `file` |  | Write job file |
 | `--run-job` | `file` |  | Run job file |
+| `--job-schedule` | `enum` | `preview install status remove` | Manage the schedule of a job file |
 | `--job` | `file` |  | Run job file |
 | `--retention-policy` | `enum` | `count: daily: weekly: monthly: tiered:` | Retention policy |
 | `--incremental-from` | `file` |  | Incremental base archive |
 | `--incremental-from-manifest` | `file` |  | Incremental base manifest |
 | `--incremental-delta` | `none` |  | Store only changes since the base archive |
+| `--dedup` | `none` |  | Store files with equal content once |
 | `--json-errors` | `none` |  | Emit JSON errors |
 | `--pcloud-oauth-url` | `text` |  | Print pCloud OAuth authorization URL |
 | `--pcloud-oauth-token` | `text` |  | Exchange pCloud OAuth code for token JSON and config hints |

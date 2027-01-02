@@ -39,6 +39,9 @@ package Backup.Scanner is
       Prepared_Payload_Path : Ada.Strings.Unbounded.Unbounded_String;
       Prepared_Compressed_Size : Interfaces.Unsigned_64 := 0;
       Link_Target           : Ada.Strings.Unbounded.Unbounded_String;
+      --  Archive path of the first scanned name of the same file, if this is
+      --  another hard link to it.
+      Hard_Link             : Ada.Strings.Unbounded.Unbounded_String;
    end record;
 
    package Entry_Vectors is new Ada.Containers.Indefinite_Vectors

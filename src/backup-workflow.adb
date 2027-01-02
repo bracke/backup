@@ -68,6 +68,8 @@ package body Backup.Workflow is
             return "ZIP size accounting overflow";
          when Backup.Zip.Write_Archive_Name_Too_Long =>
             return "archive path name is too long for ZIP";
+         when Backup.Zip.Write_Source_Changed =>
+            return "a source file with duplicates changed while the archive was written";
       end case;
    end Zip_Result_Text;
 
@@ -200,7 +202,8 @@ package body Backup.Workflow is
              Has_Prepared_Payload  => Item.Has_Prepared_Payload,
              Prepared_Payload_Path => Item.Prepared_Payload_Path,
              Prepared_Compressed_Size => Item.Prepared_Compressed_Size,
-             Content      => Item.Link_Target));
+             Content      => Item.Link_Target,
+             Hard_Link    => Item.Hard_Link));
       end loop;
    end Convert_To_Zip_Entries;
 
@@ -323,7 +326,8 @@ package body Backup.Workflow is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => Content);
+         Content      => Content,
+         Hard_Link    => Null_Unbounded_String);
    end Generated_Entry;
 
    function Kind_Name (Kind : Backup.Scanner.Entry_Kind) return String is
@@ -571,6 +575,7 @@ package body Backup.Workflow is
    procedure Build_JSON_Report
      (Config           : Backup.CLI.Configuration;
       Report           : Backup.Scanner.Scan_Report;
+      Index            : Backup.Deltas.Delta_Index;
       Include_Manifest : Boolean;
       Manifest_Content : Unbounded_String;
       Dry_Run          : Boolean;
@@ -728,6 +733,22 @@ package body Backup.Workflow is
       end loop;
       Append (Text, ASCII.LF & "  ]," & ASCII.LF);
 
+      if Config.Deduplicate and then not Dry_Run then
+         Append (Text, "  " & Q ("duplicate_entries") & ": [");
+         First := True;
+         for Position in Index.Copies.Iterate loop
+            Append (Text, (if First then "" else ",") & ASCII.LF);
+            First := False;
+            Append (Text, "    {" & Q ("archive_path") & ": "
+                    & Q (Backup.Deltas.Copy_Maps.Key (Position)));
+            Append (Text, ", " & Q ("same_content_as") & ": "
+                    & Q (To_String (Index.Copies (Position).Source)));
+            Append (Text, ", " & Q ("uncompressed_size") & ": "
+                    & Decimal (Index.Copies (Position).Size) & "}");
+         end loop;
+         Append (Text, ASCII.LF & "  ]," & ASCII.LF);
+      end if;
+
       Append (Text, "  " & Q ("symlink_entries") & ": [" & ASCII.LF);
       First := True;
       for Link of Report.Symlink_Diagnostics loop
@@ -776,7 +797,9 @@ package body Backup.Workflow is
       Manifest_Text   : Unbounded_String;
       Manifest_Status : Backup.Manifest.Build_Result;
       Incremental_Plan : Backup.Incremental.Plan;
-      Delta_Index_Text : Unbounded_String;
+      Index        : Backup.Deltas.Delta_Index;
+      --  With deduplication, Report.Entries keeps only what is stored.
+      All_Entries  : Backup.Scanner.Entry_Vectors.Vector;
       Incremental_Status : Backup.Incremental.Plan_Status;
       Has_Incremental : constant Boolean :=
         Length (Config.Incremental_From_Archive) > 0
@@ -902,6 +925,10 @@ package body Backup.Workflow is
                   end if;
                   raise;
             end;
+
+            if Verify_Status = Backup.Verify.Verify_Ok then
+               Backup.Deltas.Append_Copies (To_String (Read_Path), Verify_Report.Entries);
+            end if;
 
             if Envelope_Status = Backup.Encryption.Envelope_Ok then
                Delete_If_Exists (To_String (Read_Path));
@@ -1096,14 +1123,16 @@ package body Backup.Workflow is
          return Execution_Scan_Failed;
       end if;
 
+      All_Entries := Report.Entries;
       if Config.Incremental_Delta then
          if not Backup.Deltas.Select_Changes
            (Parent_Path => To_String (Config.Incremental_From_Archive),
             Output_Path => To_String (Config.Output_Path),
             Password    => Config.Password,
+            Deduplicate => Config.Deduplicate,
             Entries     => Report.Entries,
             Plan        => Incremental_Plan,
-            Index_Text  => Delta_Index_Text,
+            Index       => Index,
             Diagnostic  => Diagnostic)
          then
             return Execution_Incremental_Failed;
@@ -1111,21 +1140,31 @@ package body Backup.Workflow is
          Backup.Incremental.Append_Skipped_From_Report (Incremental_Plan, Report);
       elsif Length (Config.Incremental_From_Archive) > 0 then
          declare
-            Index  : Backup.Deltas.Delta_Index;
+            Base   : Backup.Deltas.Delta_Index;
             Status : constant Backup.Deltas.Read_Status := Backup.Deltas.Read_Index
               (To_String (Config.Incremental_From_Archive), Config.Password,
-               Index, Diagnostic);
+               Base, Diagnostic);
          begin
-            --  A delta lists only its own changes, so a full plan against it
-            --  would report everything else as added.
-            if Status /= Backup.Deltas.Read_Full then
-               if Status = Backup.Deltas.Read_Delta then
-                  Diagnostic := "incremental archive is a delta; use incremental delta mode: "
+            --  An index means that some files are not listed in the archive itself, so a
+            --  full plan against it would report them as added.
+            if Status /= Backup.Deltas.Read_Full or else Base.Present then
+               if Status /= Backup.Deltas.Read_Failed then
+                  Diagnostic :=
+                    (if Status = Backup.Deltas.Read_Delta then "incremental archive is a delta"
+                     else "incremental archive is deduplicated")
+                    & "; use incremental delta mode: "
                     & Config.Incremental_From_Archive;
                end if;
                return Execution_Incremental_Failed;
             end if;
          end;
+      end if;
+
+      --  A dry run reports every file as it would be included.
+      if Config.Deduplicate and then not Config.Incremental_Delta and then not Config.Dry_Run
+        and then not Backup.Deltas.Select_Distinct (Report.Entries, Index, Diagnostic)
+      then
+         return Execution_Scan_Failed;
       end if;
 
       if (Config.Manifest or else Config.List_JSON)
@@ -1232,7 +1271,7 @@ package body Backup.Workflow is
             end if;
          elsif Config.List_JSON then
             Build_JSON_Report
-              (Config, Report, Config.Manifest, Manifest_Text, True,
+              (Config, Report, Index, Config.Manifest, Manifest_Text, True,
                To_String (Config.Output_Path), Diagnostic);
          else
             Build_Dry_Run_Report (Report, Config.Manifest, Diagnostic);
@@ -1241,9 +1280,9 @@ package body Backup.Workflow is
       end if;
 
       Convert_To_Zip_Entries (Report.Entries, Zip_Entries);
-      if Config.Incremental_Delta then
+      if Index.Present then
          --  Readers expect the index at the start of the file.
-         Zip_Entries.Prepend (Generated_Entry (Backup.Deltas.Index_Path, Delta_Index_Text));
+         Zip_Entries.Prepend (Generated_Entry (Backup.Deltas.Index_Path, Backup.Deltas.Image (Index)));
       end if;
       if Config.Manifest then
          Zip_Entries.Append (Generated_Entry (Backup.Manifest.Manifest_Path, Manifest_Text));
@@ -1259,7 +1298,8 @@ package body Backup.Workflow is
                 (To_String (Config.Output_Path), ".phase19-encrypted.tmp");
             Envelope_Status : Backup.Encryption.Envelope_Status;
          begin
-            Zip_Status := Backup.Zip.Create_Archive (Plain_Path, Zip_Entries);
+            Zip_Status := Backup.Zip.Create_Archive
+              (Plain_Path, Zip_Entries, Backup.Deltas.Expected_Content (Index));
             if Zip_Status /= Backup.Zip.Write_Ok then
                Release_Prepared_Payloads;
                Delete_If_Exists (Plain_Path);
@@ -1270,7 +1310,7 @@ package body Backup.Workflow is
             Envelope_Status := Backup.Encryption.Encrypt_File
               (Plain_Path, Encrypted_Path,
                Config.Password, Config.Cipher, Diagnostic,
-               Is_Delta => Config.Incremental_Delta);
+               Is_Delta => Index.Present);
             Delete_If_Exists (Plain_Path);
             if Envelope_Status /= Backup.Encryption.Envelope_Ok then
                Delete_If_Exists (Encrypted_Path);
@@ -1306,7 +1346,8 @@ package body Backup.Workflow is
             if not Direct then
                Copy_Permissions (Final, Target);
             end if;
-            Zip_Status := Backup.Zip.Create_Archive (Target, Zip_Entries);
+            Zip_Status := Backup.Zip.Create_Archive
+              (Target, Zip_Entries, Backup.Deltas.Expected_Content (Index));
             if Zip_Status /= Backup.Zip.Write_Ok then
                Release_Prepared_Payloads;
                if not Direct then
@@ -1432,7 +1473,7 @@ package body Backup.Workflow is
             Metadata_Status := Backup.Catalog.Attach_Run_Metadata
               (Catalog_Path      => To_String (Config.Catalog_File),
                Archive_Path      => To_String (Config.Output_Path),
-               Scanned_Entries   => Report.Entries,
+               Scanned_Entries   => (if Config.Deduplicate then All_Entries else Report.Entries),
                Parent_Archive_Id => To_String (Parent_Id),
                Retention_Group   => To_String (Config.Retention_Override),
                Remote_URL        => To_String (Config.Remote_URL),
@@ -1460,7 +1501,7 @@ package body Backup.Workflow is
               (Incremental_Plan, Diagnostic);
          else
             Build_JSON_Report
-              (Config, Report, Config.Manifest, Manifest_Text, False,
+              (Config, Report, Index, Config.Manifest, Manifest_Text, False,
                To_String (Config.Output_Path), Diagnostic);
          end if;
       end if;

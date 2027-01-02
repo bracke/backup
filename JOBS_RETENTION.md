@@ -1,4 +1,4 @@
-# Backup jobs, scheduling metadata, and retention policies
+# Backup jobs, scheduling, and retention policies
 
 This document describes the Phase 20 automated-job layer. It is intentionally separate from the one-shot archive creation, verification, extraction, incremental-planning, and encryption code paths. A job file is a persisted configuration that is loaded, validated, converted to the existing CLI configuration record, and then executed through the same workflow used by ordinary CLI archive creation.
 
@@ -68,6 +68,7 @@ format=backup-job-v1
 | `incremental_from_manifest` | no | existing ordinary manifest file | Plan against a previous manifest. Mutually exclusive with `incremental_from`. |
 | `incremental_delta` | no | `true`, `false` | Store only changes. See [delta backups](#delta-backups). Default is `false`. |
 | `full_every` | no | positive count | Archives per delta chain before a new full one. Default is 7. Requires `incremental_delta=true`. |
+| `dedup` | no | `true`, `false` | Store files with equal content once. See [duplicate files](README.md#duplicate-files). With `incremental_from` it requires `incremental_delta=true`. Default is `false`. |
 | `encrypt` | no | `true`, `false` | Create an encrypted archive envelope. Requires a password source. |
 | `password_file` | conditional | existing ordinary file | Password source for encrypted archive creation or encrypted prior archives. |
 | `password_env` | conditional | non-empty environment variable name | Environment password source. |
@@ -76,7 +77,7 @@ format=backup-job-v1
 | `verify_after` | no | `true`, `false` | Run archive verification after a successful backup. Dry-run reports this phase as skipped. |
 | `retention_after` | no | `true`, `false` | Run retention cleanup after backup and optional verification. |
 | `retention` | no | see below | Retention policy. Default is `none`. |
-| `schedule` | no | see below | Parsed scheduling metadata. It does not cause background execution by itself. |
+| `schedule` | no | see below | When to run the job. Takes effect with [`--job-schedule install`](#scheduling). |
 
 For [native Proton Drive jobs](docs/PROTON_DRIVE.md#unattended-jobs-without-the-cli), set `remote=protondrive://my-files/backups/`, `remote_proton_drive_native_session_file=/absolute/path/to/session` and `upload_after=true` or `sync_after=true`. The scheduler needs both credential file variables or access to the configured keyring.
 
@@ -176,25 +177,50 @@ For `output_naming=sequence`, the managed set includes the configured base archi
 
 `Select_Retention_Deletions` also refuses any candidate not explicitly marked as managed, which protects the lower-level retention selector from accidental misuse.
 
-## Scheduling metadata boundary
+## Scheduling
 
-The `schedule` key is constrained metadata for external scheduler integration or a future scheduler adapter. It is parsed and validated, but it does not start a background daemon and does not make the tool run asynchronously.
+The `schedule` key says when a job should run. Accepted values are:
 
-Accepted values are:
-
-- `external`
-- `manual`
-- `disabled`
+- `external`, `manual`, `disabled` or empty: `backup` does not schedule the job
 - `interval-hours:N`, where `N > 0`
 - `daily-at:HH:MM`, where `HH:MM` is in the `00:00` through `23:59` range
 
-The explicit execution command remains:
+Setting the key alone starts nothing. Register the job with the scheduler of the
+system, as the user who should run it:
+
+```sh
+backup --job-schedule preview backup.conf
+backup --job-schedule install backup.conf
+backup --job-schedule status backup.conf
+backup --job-schedule remove backup.conf
+```
+
+`preview` prints what `install` would register. Run `install` again after changing
+`schedule`, moving the program or moving the job file; remove the schedule before
+moving the job file. Other changes to the job file need no new installation.
+`install` accepts intervals of up to 744 hours.
+
+| System | What is installed | Missed runs |
+| --- | --- | --- |
+| Linux | `backup-job-NAME.service` and `.timer` in `~/.config/systemd/user` | Made up at the next start, for daily jobs and intervals of 1, 2, 3, 4, 6, 8, 12 or 24 hours. These run at fixed times of the day. Other intervals run 10 minutes after login and then every N hours. |
+| macOS | `backup-job-NAME.plist` in `~/Library/LaunchAgents` | A daily run missed during sleep starts on wake. One missed while switched off is skipped. |
+| Windows | Task `backup-job-NAME` | Made up as soon as possible. |
+
+- Jobs run only while you are logged in. On Linux, `loginctl enable-linger` lifts
+  this limit.
+- Relative paths in the job file start from the folder where you ran `install`.
+  Absolute paths are safer.
+- The scheduler does not see variables set in your terminal. Use `password_file`
+  rather than `password_env`. `password_prompt=true` is rejected.
+- On Linux, read the job reports with `journalctl --user -u 'backup-job-*'`.
+- A run that starts while the previous one is active stops with
+  `job is already running`.
+
+To use cron or another scheduler instead, set `schedule=external` and let it run:
 
 ```sh
 backup --run-job backup.conf
 ```
-
-This boundary keeps scheduling orchestration separate from archive correctness. Every job run still uses the existing scan, ignore, compression, deterministic metadata, ZIP64, symlink, verification, extraction compatibility, incremental planning, and encryption invariants.
 
 ## Overlapping and interrupted runs
 

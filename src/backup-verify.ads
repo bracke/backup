@@ -42,6 +42,12 @@ package Backup.Verify is
       Owner_GID         : Interfaces.Unsigned_32 := 0;
       Xattr_Blob        : Ada.Strings.Unbounded.Unbounded_String :=
         Ada.Strings.Unbounded.Null_Unbounded_String;
+      --  Modification time in seconds since 1970 in UTC, or 0 if the archive only
+      --  has the DOS time, which is then in an unknown local time.
+      Modified          : Interfaces.Unsigned_64 := 0;
+      --  Archive path of another entry that was the same file on disk.
+      Hard_Link         : Ada.Strings.Unbounded.Unbounded_String :=
+        Ada.Strings.Unbounded.Null_Unbounded_String;
       Link_Target       : Ada.Strings.Unbounded.Unbounded_String :=
         Ada.Strings.Unbounded.Null_Unbounded_String;
    end record;

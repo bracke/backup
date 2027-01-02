@@ -74,6 +74,8 @@ package Backup.CLI is
       Incremental_From_Archive  : Ada.Strings.Unbounded.Unbounded_String;
       Incremental_From_Manifest : Ada.Strings.Unbounded.Unbounded_String;
       Incremental_Delta : Boolean := False;
+      --  Store files with equal content once. See Backup.Deltas.
+      Deduplicate : Boolean := False;
       Compression    : Compression_Mode := Compression_Auto;
       Compression_Set : Boolean := False;
       Symlinks       : Symlink_Mode := Symlinks_Skip;

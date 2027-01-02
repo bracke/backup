@@ -27,7 +27,9 @@ is
          when Advanced_catalog1 => return "help.advanced.catalog1";
          when Advanced_catalog2 => return "help.advanced.catalog2";
          when Advanced_jobs => return "help.advanced.jobs";
+         when Advanced_job_schedule => return "help.advanced.job_schedule";
          when Advanced_incremental => return "help.advanced.incremental";
+         when Advanced_dedup => return "help.advanced.dedup";
          when Advanced_encryption => return "help.advanced.encryption";
          when Advanced_restore => return "help.advanced.restore";
          when Advanced_diagnostics => return "help.advanced.diagnostics";
@@ -114,7 +116,9 @@ is
          when Advanced_catalog1 => return Role_Muted;
          when Advanced_catalog2 => return Role_Muted;
          when Advanced_jobs => return Role_Muted;
+         when Advanced_job_schedule => return Role_Muted;
          when Advanced_incremental => return Role_Muted;
+         when Advanced_dedup => return Role_Muted;
          when Advanced_encryption => return Role_Muted;
          when Advanced_restore => return Role_Muted;
          when Advanced_diagnostics => return Role_Muted;

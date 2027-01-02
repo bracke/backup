@@ -98,8 +98,9 @@ and conflict options work as for a full archive.
   if one is missing or changed, and extract does so before writing any file.
 - Every delta depends on its whole chain, so losing one archive loses the
   backups after it. Start a new full archive regularly.
-- A file is stored again when its content, modification time, executable bit,
-  owner or extended attributes change. Renamed files are stored again.
+- A file is stored again when its content, modification time, permissions,
+  owner or extended attributes change. Renamed files are stored again unless you
+  use [`--dedup`](#duplicate-files).
 - For encrypted backups use the same password for the whole chain. The envelope
   header shows that an archive is a delta but not what it depends on.
 - `--upload` and `--sync` send only the new archive. Its parents must already be
@@ -112,6 +113,45 @@ and conflict options work as for a full archive.
 
 [Backup jobs](JOBS_RETENTION.md#delta-backups) can pick the parent, start new
 chains and prune old ones automatically.
+
+## Duplicate Files
+
+`--dedup` stores files with equal content once. Files match by SHA-256 of their
+whole content, whatever their names:
+
+```sh
+backup --dedup ARCHIVE.zip INPUT
+backup --dedup --incremental-from monday.zip --incremental-delta tuesday.zip INPUT
+```
+
+With `--incremental-delta`, a file that an earlier archive of the chain holds
+under another name is not stored again, so a renamed or moved file takes almost
+no space. This needs parents that were also made with `--dedup`.
+
+- Only `backup` can restore the duplicates. Other ZIP tools see each content
+  once, under its first name, and the index at `.backup/delta-index`. Versions
+  of `backup` without this feature refuse the archive.
+- `--verify`, `--extract`, `--list` and the catalog cover the duplicates. Each
+  one is restored as a separate file with its own time, mode and owner.
+- Every file is read once more to compute its hash.
+- A large file with a small change is still stored again in full.
+- `--dedup` only works when creating an archive. With `--incremental-from` it
+  also requires `--incremental-delta`. A `--dry-run` without a delta lists all
+  files and does not look for duplicates.
+- If a file with duplicates changes while the archive is written, the backup
+  stops. Run it again.
+
+## Hard Links and Sparse Files
+
+Hard links between files in the same backup are restored as hard links. Each name
+still holds its full content in the archive, so other ZIP tools can extract it.
+Add `--dedup` to store that content once. If the destination has no hard links,
+or a filter excludes the other names, the file is restored as a separate copy.
+Archives made by earlier versions do not record hard links.
+
+Restore leaves blocks of zeros as holes, so sparse files do not take up their
+full size again. This applies to every archive and to zeros that were not holes in
+the original. Creating an archive still reads a sparse file at its full size.
 
 ## Restore and Listing
 
@@ -127,7 +167,13 @@ backup --extract ARCHIVE.zip --output-dir OUT --overwrite
 backup --extract ARCHIVE.zip --output-dir OUT --rename-existing
 ```
 
-The default restore conflict policy remains conservative: existing destination paths are rejected. `--skip-existing` leaves existing paths untouched, `--overwrite` replaces existing ordinary files only, and `--rename-existing` moves existing destinations to a `.existing.N` sibling before restore. Regular file mtime, Unix executable/file mode, uid/gid ownership metadata, extended attributes, and POSIX ACL xattrs are preserved on restore when supported by the runtime and destination filesystem. Unsupported metadata operations are skipped best-effort so archives remain portable across non-POSIX or restricted targets. Traditional ZipCrypto and WinZip AES-encrypted stored and deflated ZIP entries can be listed, verified, and extracted with `--password-file`, `--password-env`, or `--password-prompt`. Complete split ZIP sets using numbered `.z01`, `.z02`, ... parts plus the final `.zip` file are assembled for listing, verification, and extraction. ZIP bzip2, bounded ZIP-LZMA, and Zstandard creation and unencrypted verification/extraction for classic and ZIP64 metadata are in-process through zlib. ZIP method ids are stable: bzip2 uses method 12, LZMA uses method 14, Zstandard uses method 93 for created archives and accepts legacy method 20 on read, and PPMd uses method 98. ZIP PPMd (method 98) is not supported: it is PPMd var.I, which zlib does not implement (zlib's PPMd is var.H, used inside 7z containers).
+The default restore conflict policy remains conservative: existing destination paths are rejected. `--skip-existing` leaves existing paths untouched, `--overwrite` replaces existing ordinary files only, and `--rename-existing` moves existing destinations to a `.existing.N` sibling before restore. Regular file modification time (to the second), Unix permissions, uid/gid ownership metadata, extended attributes, and POSIX ACL xattrs are preserved on restore when supported by the runtime and destination filesystem. Unsupported metadata operations are skipped best-effort so archives remain portable across non-POSIX or restricted targets. Traditional ZipCrypto and WinZip AES-encrypted stored and deflated ZIP entries can be listed, verified, and extracted with `--password-file`, `--password-env`, or `--password-prompt`. Complete split ZIP sets using numbered `.z01`, `.z02`, ... parts plus the final `.zip` file are assembled for listing, verification, and extraction. ZIP bzip2, bounded ZIP-LZMA, and Zstandard creation and unencrypted verification/extraction for classic and ZIP64 metadata are in-process through zlib. ZIP method ids are stable: bzip2 uses method 12, LZMA uses method 14, Zstandard uses method 93 for created archives and accepts legacy method 20 on read, and PPMd uses method 98. ZIP PPMd (method 98) is not supported: it is PPMd var.I, which zlib does not implement (zlib's PPMd is var.H, used inside 7z containers).
+
+Set-user-ID, set-group-ID and sticky bits are not stored. Archives made by earlier
+versions record only whether a file was executable, so their files are restored with
+mode 0755 or 0644. Their modification times are restored correctly if the archive
+was made on Linux or macOS. The first delta after an upgrade stores files with other
+permissions again.
 
 
 ## Advanced CLI Reference
@@ -238,11 +284,11 @@ Job options:
 - `--retention-policy POLICY` overrides the job retention policy for one run.
 
 Job files support repeated `source=`/`input=` and `ignore=` keys plus scalar
-settings for `output=`, `output_naming=`, `compression=`, `symlinks=`,
+settings for `output=`, `output_naming=`, `compression=`, `symlinks=`, `dedup=`,
 `manifest=`, `deterministic=`, size limits, incremental sources, encryption,
 post-backup verification, retention, remote upload/sync, catalog indexing, and
-`schedule=` metadata. `schedule=` is validated metadata only; it does not install
-or start a daemon or host scheduler task. See `JOBS_RETENTION.md` for the
+`schedule=`. `--job-schedule install JOB_FILE` runs the job on that schedule; see
+[scheduling](JOBS_RETENTION.md#scheduling). See `JOBS_RETENTION.md` for the
 complete key reference, retention policies, execution marker behavior, and
 failure semantics.
 

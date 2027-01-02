@@ -8,6 +8,7 @@ with Interfaces;
 
 with GNAT.OS_Lib;
 
+with Hostkit.Host;
 with Hostkit.Locks;
 with Hostkit.Metadata;
 
@@ -15,11 +16,13 @@ with Project_Tools.Files;
 
 with Backup.CLI;
 with Backup.Encryption;
+with Backup.Job_Schedules;
 with Backup.Jobs;
 
 procedure Backup_Jobs_Tests is
    use Ada.Strings.Unbounded;
    use type Ada.Containers.Count_Type;
+   use type Ada.Directories.File_Size;
    use type Backup.CLI.Compression_Mode;
    use type Backup.Encryption.Password_Source_Kind;
    use type Backup.Jobs.Archive_Naming_Policy;
@@ -855,6 +858,104 @@ begin
                    "replacement keeps permissions: " & To_String (Diagnostic));
          end;
       end if;
+   end;
+
+   --  A schedule becomes a definition for the scheduler of each host.
+   declare
+      use Backup.Job_Schedules;
+      package Host renames Hostkit.Host;
+
+      Item : Registration :=
+        (Name      => To_Unbounded_String ("backup-job-home-1234abcd"),
+         Program   => To_Unbounded_String ("/opt/my tools/backup"),
+         Job_File  => To_Unbounded_String ("/home/me/a & b/home.conf"),
+         Directory => To_Unbounded_String ("/home/me/a & b"),
+         User      => To_Unbounded_String ("PC\me"),
+         Schedule  => To_Unbounded_String ("daily-at:02:05"));
+
+      procedure Has (Text, Part, Name : String) is
+      begin
+         Check (Index (To_Unbounded_String (Text), Part) /= 0, Name & ": " & Part);
+      end Has;
+
+      function Rejected (Platform : Host.Kind) return Boolean is
+         Text : Unbounded_String;
+      begin
+         Text := To_Unbounded_String (Definition (Platform, Item));
+         return Length (Text) = 0;
+      exception
+         when Invalid_Registration => return True;
+      end Rejected;
+   begin
+      Check (Installable ("daily-at:23:59"), "daily schedule is installable");
+      Check (Installable ("interval-hours:744"), "31 day interval is installable");
+      Check (not Installable ("interval-hours:745"), "longer interval is not installable");
+      Check (not Installable ("external") and then not Installable ("") and then not Installable ("manual"),
+             "a schedule without a time is not installable");
+
+      Has (Timer_Definition (Item), "OnCalendar=*-*-* 02:05:00", "daily timer");
+      Has (Timer_Definition (Item), "Persistent=true", "daily timer");
+      Has (Definition (Host.Linux, Item), "WorkingDirectory=/home/me/a & b" & ASCII.LF, "service");
+      Has (Definition (Host.Linux, Item),
+           "ExecStart=""/opt/my tools/backup"" --run-job ""/home/me/a & b/home.conf""" & ASCII.LF, "service");
+      Has (Definition (Host.MacOS, Item),
+           "<key>Hour</key><integer>2</integer><key>Minute</key><integer>5</integer>", "daily agent");
+      Has (Definition (Host.MacOS, Item), "<string>/home/me/a &amp; b/home.conf</string>", "daily agent");
+      Has (Definition (Host.Windows, Item),
+           "<StartBoundary>2020-01-01T02:05:00</StartBoundary><ScheduleByDay>", "daily task");
+      Has (Definition (Host.Windows, Item),
+           "--run-job &quot;/home/me/a &amp; b/home.conf&quot;", "daily task");
+
+      Item.Schedule := To_Unbounded_String ("interval-hours:6");
+      Has (Timer_Definition (Item), "OnCalendar=*-*-* 00/6:00:00", "six hour timer");
+      Has (Definition (Host.MacOS, Item), "<key>StartInterval</key><integer>21600</integer>", "six hour agent");
+      Has (Definition (Host.Windows, Item), "<Interval>PT6H</Interval>", "six hour task");
+      Item.Schedule := To_Unbounded_String ("interval-hours:36");
+      Has (Timer_Definition (Item), "OnUnitActiveSec=36h", "36 hour timer");
+
+      Item.Job_File := To_Unbounded_String ("/home/me/100%.conf");
+      Check (Rejected (Host.Linux), "systemd specifier in a path is rejected");
+      Check (Rejected (Host.Windows), "Windows variable in a path is rejected");
+      Item.Job_File := To_Unbounded_String ("/home/me/line" & ASCII.LF & "ExecStart=x");
+      Check (Rejected (Host.Linux) and then Rejected (Host.MacOS) and then Rejected (Host.Windows),
+             "line break in a path is rejected");
+
+      Check (Registration_Name (Root & "/a b.conf") = Registration_Name (Root & "/a b.conf")
+             and then Registration_Name (Root & "/a b.conf") /= Registration_Name (Root & "/c/a b.conf"),
+             "the registration name depends on the full path");
+      Check (Index (To_Unbounded_String (Registration_Name (Root & "/a b.conf")), "backup-job-a-b-") = 1,
+             "the registration name holds a safe file name");
+      Check (not Run ("status", Root & "/never-scheduled.conf"), "status of an unscheduled job fails");
+      Check (not Run ("install", Root & "/never-scheduled.conf"), "a missing job file is not scheduled");
+   end;
+
+   --  A job with deltas and deduplication does not store a renamed file again.
+   declare
+      Diagnostic : Unbounded_String;
+      Dedup_Job  : constant String := Root & "/dedup.conf";
+      Data       : constant String (1 .. 30_000) := [for I in 1 .. 30_000 => Character'Val (I * 7 mod 253)];
+   begin
+      Ensure_Directory (Root & "/dedup");
+      Project_Tools.Files.Write_Raw_File (Root & "/dedup/old.bin", Data);
+      Write_File
+        (Dedup_Job,
+         "format=backup-job-v1" & ASCII.LF & "name=dedup" & ASCII.LF
+         & "source=" & Root & "/dedup" & ASCII.LF & "output=" & Root & "/dedup.zip" & ASCII.LF
+         & "output_naming=sequence" & ASCII.LF & "compression=store" & ASCII.LF
+         & "incremental_delta=true" & ASCII.LF & "dedup=true" & ASCII.LF & "verify_after=true" & ASCII.LF);
+      Check (Backup.Jobs.Execute (Dedup_Job, Diagnostic => Diagnostic) = Backup.Jobs.Job_Ok,
+             "first deduplicating job run: " & To_String (Diagnostic));
+      Ada.Directories.Rename (Root & "/dedup/old.bin", Root & "/dedup/new.bin");
+      Check (Backup.Jobs.Execute (Dedup_Job, Diagnostic => Diagnostic) = Backup.Jobs.Job_Ok
+             and then Ada.Directories.Size (Root & "/dedup-000002.zip") < 5_000,
+             "renamed file in a deduplicating job: " & To_String (Diagnostic));
+      Write_File
+        (Dedup_Job,
+         "format=backup-job-v1" & ASCII.LF & "name=dedup" & ASCII.LF
+         & "source=" & Root & "/dedup" & ASCII.LF & "output=" & Root & "/dedup.zip" & ASCII.LF
+         & "incremental_from=" & Root & "/dedup-000001.zip" & ASCII.LF & "dedup=true" & ASCII.LF);
+      Check (Backup.Jobs.Execute (Dedup_Job, Diagnostic => Diagnostic) = Backup.Jobs.Job_Malformed,
+             "dedup with a full incremental is refused");
    end;
 
    Project_Tools.Files.Delete_Tree (Root);

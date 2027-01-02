@@ -183,7 +183,8 @@ procedure Backup_Restore_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => Null_Unbounded_String);
+         Content      => Null_Unbounded_String,
+         Hard_Link    => Null_Unbounded_String);
    end Make_File;
 
    function Make_Symlink
@@ -206,7 +207,8 @@ procedure Backup_Restore_Tests is
          Has_Prepared_Payload  => False,
          Prepared_Payload_Path => Ada.Strings.Unbounded.Null_Unbounded_String,
          Prepared_Compressed_Size => 0,
-         Content      => To_Unbounded_String (Target));
+         Content      => To_Unbounded_String (Target),
+         Hard_Link    => Null_Unbounded_String);
    end Make_Symlink;
 
    function Read_All (Path : String) return Ada.Streams.Stream_Element_Array is

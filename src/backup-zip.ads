@@ -1,3 +1,4 @@
+with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Strings.Unbounded;
 with Interfaces;
@@ -21,7 +22,8 @@ package Backup.Zip is
       Write_Output_Error,
       Write_Compression_Failed,
       Write_Size_Overflow,
-      Write_Archive_Name_Too_Long);
+      Write_Archive_Name_Too_Long,
+      Write_Source_Changed);
 
    type Source_Kind is
      (Source_File,
@@ -39,6 +41,8 @@ package Backup.Zip is
       Prepared_Payload_Path : Ada.Strings.Unbounded.Unbounded_String;
       Prepared_Compressed_Size : Interfaces.Unsigned_64 := 0;
       Content      : Ada.Strings.Unbounded.Unbounded_String;
+      --  Archive path of another entry that is the same file on disk.
+      Hard_Link    : Ada.Strings.Unbounded.Unbounded_String;
    end record;
 
    function Method_Number
@@ -58,6 +62,8 @@ package Backup.Zip is
       Owner_UID      : Interfaces.Unsigned_32 := 0;
       Owner_GID      : Interfaces.Unsigned_32 := 0;
       Xattr_Blob     : Ada.Strings.Unbounded.Unbounded_String;
+      --  Modification time in seconds since 1970 in UTC, or 0 if unknown.
+      Modified       : Interfaces.Unsigned_64 := 0;
    end record;
 
    function Read_File_Metadata
@@ -77,9 +83,21 @@ package Backup.Zip is
      (Text : Ada.Strings.Unbounded.Unbounded_String)
       return Interfaces.Unsigned_32;
 
+   type Content_Identity is record
+      Crc32 : Interfaces.Unsigned_32 := 0;
+      Size  : Interfaces.Unsigned_64 := 0;
+   end record;
+
+   package Content_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type     => String,
+      Element_Type => Content_Identity);
+
+   --  Expected names entries that must still have the content seen earlier,
+   --  because other files rely on it.
    function Create_Archive
      (Output_Path : String;
-      Entries     : Source_Entry_Vectors.Vector)
+      Entries     : Source_Entry_Vectors.Vector;
+      Expected    : Content_Maps.Map := Content_Maps.Empty_Map)
       return Write_Result;
 
    function Create_Archive

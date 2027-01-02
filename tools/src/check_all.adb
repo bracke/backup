@@ -151,6 +151,11 @@ begin
      ("tar", "tar executable not found on PATH");
 
    Require_File ("LICENSE");
+   Require_Text ("LICENSE", "MIT License");
+   Require_Text ("LICENSE", "Version 2.0, January 2004");
+   Require_Text ("LICENSE", "LLVM Exceptions to the Apache 2.0 License");
+   Require_File ("CHANGELOG.md");
+   Require_Text ("CHANGELOG.md", "## [Unreleased]");
    Require_File ("README.md");
    Require_File ("AGENTS.md");
    Require_File ("backup_spark.gpr");
@@ -1127,6 +1132,8 @@ begin
    Require_Absolute_Directory (Install_Prefix & "/share/completions");
    Require_Absolute_Directory (Install_Prefix & "/share/examples/backup");
    Require_Absolute_File (Install_Prefix & "/share/man/man1/backup.1");
+   Require_Absolute_File (Install_Prefix & "/share/doc/backup/LICENSE");
+   Require_Absolute_File (Install_Prefix & "/share/doc/backup/CHANGELOG.md");
    Require_Absolute_File (Install_Prefix & "/bin/backup_complete");
    Require_Absolute_File (Install_Prefix & "/share/completions/backup.fish");
    Require_Absolute_File (Install_Prefix & "/share/completions/backup.ps1");

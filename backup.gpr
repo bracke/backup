@@ -40,6 +40,7 @@ project Backup is
 
    package Install is
       for Artifacts (".") use ("share");
+      for Artifacts ("share/doc/backup") use ("LICENSE", "CHANGELOG.md");
    end Install;
 
 end Backup;

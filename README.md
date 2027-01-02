@@ -297,7 +297,8 @@ failure semantics.
 The install target includes user-facing support files under `share`: localized
 messages at `share/backup/messages.catalog`, a man page at
 `share/man/man1/backup.1`, Fish, PowerShell, and Zsh completions under `share/completions`,
-and an example job file under `share/examples/backup`.
+an example job file under `share/examples/backup`, and the licence and changelog under
+`share/doc/backup`.
 `tools/bin/package_release` stages the installed tree, writes a manifest, creates
 a tarball, and records a checksum for release-package smoke testing. The installed man page, advanced-help catalog entries, shell completions, generated Ada help-order package, and `docs/CLI_SURFACE.md` command-mode contract are generated from `tools/cli_surface.conf` by `tools/bin/generate_cli_surface` and checked by `tools/bin/check_cli_surface` during release verification. Bash completion can be enabled with
 `complete -o default -C backup_complete backup` after installing the two executables on PATH.
@@ -331,3 +332,8 @@ tools/bin/check_all
 - `docs/LEGACY_TESTS.md` records that no repaired tests are currently outside release readiness.
 - `docs/SYMLINKS.md` documents symlink archive and restore behavior.
 - `docs/history/` keeps older phase-completeness notes out of the root release surface.
+- `CHANGELOG.md` lists notable changes.
+
+## License
+
+MIT or Apache-2.0 with the LLVM exception, at your choice. See [LICENSE](LICENSE).

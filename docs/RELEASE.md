@@ -25,7 +25,7 @@ The checker requires:
 - `alr exec -- gprinstall -p -P backup.gpr --prefix=/tmp/backup-install-smoke` succeeds
 - the installed `backup --version` executable runs from the temporary install prefix
 - installed project/source artifacts exist under `bin`, `include/backup`, and `share/gpr`
-- installed user support files exist under `share/backup`, `share/man`, `share/completions`, and `share/examples/backup`
+- installed user support files exist under `share/backup`, `share/man`, `share/completions`, `share/examples/backup`, and `share/doc/backup` with the licence and changelog
 - Bash completion smoke runs the installed `bin/backup_complete` and checks option, inline and separate values
 - Fish, Zsh, and PowerShell completion smoke scripts run; Linux CI installs all three shells first, and the scripts fail instead of skipping when `CI=true` or `BACKUP_COMPLETION_STRICT=1`
 - the S3, Google Drive, pCloud, and Proton Drive compatibility gates pass, against a real provider or the local fixtures as described in [Provider Gates In CI](#provider-gates-in-ci)

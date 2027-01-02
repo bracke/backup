@@ -1,7 +1,8 @@
 with Ada.Characters.Handling;
-with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Strings.Unbounded;
+
+with Hostkit.Resources;
 
 with Messages.Arguments;
 with Messages.Result;
@@ -13,18 +14,10 @@ package body Backup.Messages is
    Runtime : Standard.Messages.Runtime.Instance;
    Locale  : Unbounded_String := To_Unbounded_String ("en");
 
+   --  Looked up beside the program, never in the current directory: backup runs
+   --  from anywhere, and a directory it runs in must not supply its messages.
    function Catalog_Path return String is
-   begin
-      if Ada.Directories.Exists ("share/backup/messages.catalog") then
-         return "share/backup/messages.catalog";
-      elsif Ada.Directories.Exists ("../share/backup/messages.catalog") then
-         return "../share/backup/messages.catalog";
-      elsif Ada.Directories.Exists ("messages.catalog") then
-         return "messages.catalog";
-      else
-         return "share/backup/messages.catalog";
-      end if;
-   end Catalog_Path;
+     (Hostkit.Resources.Beside_Executable ("share/backup/messages.catalog"));
 
    function Normalize_Locale (Item : String) return String is
       use Ada.Characters.Handling;
@@ -190,7 +183,13 @@ package body Backup.Messages is
       Args : Standard.Messages.Arguments.Arguments;
    begin
       Standard.Messages.Arguments.Set (Args, Arg_Key, Arg_Value);
-      return Render (Key, Args);
+      declare
+         Result : constant String := Render (Key, Args);
+      begin
+         --  Without a catalog, still show the value: it may be the only reason
+         --  given for a failure.
+         return (if Result = Key then Key & ": " & Arg_Value else Result);
+      end;
    end Text;
 
 begin

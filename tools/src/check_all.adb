@@ -6,6 +6,7 @@ with Ada.Text_IO;
 
 with GNAT.OS_Lib;
 
+with Backup_Tool_Support;
 with Project_Tools.Files;
 with Project_Tools.Lanes;
 with Project_Tools.Processes;
@@ -1134,6 +1135,33 @@ begin
    Step
      ("installed backup version smoke", Root,
       Install_Prefix & "/bin/backup", [new String'("--version")]);
+
+   --  Messages must be found from any directory, not only from the source tree.
+   if Project_Tools.Lanes.Selected ("installed messages smoke") then
+      declare
+         Output : constant String := Install_Prefix & "/messages-smoke.txt";
+         Args   : GNAT.OS_Lib.Argument_List :=
+           [new String'("--verify"), new String'("missing.zip")];
+         Done   : Boolean;
+         Code   : Integer;
+      begin
+         Ada.Text_IO.Put_Line ("==> installed messages smoke");
+         Ada.Directories.Set_Directory (Install_Prefix & "/bin");
+         GNAT.OS_Lib.Spawn
+           (Install_Prefix & "/bin/backup", Args, Output, Done, Code, Err_To_Out => True);
+         Ada.Directories.Set_Directory (Root);
+         for Arg of Args loop
+            GNAT.OS_Lib.Free (Arg);
+         end loop;
+         if not Done
+           or else Code = 0
+           or else not Backup_Tool_Support.Contains
+             (Output, "backup: archive part could not be opened: missing.zip")
+         then
+            Backup_Tool_Support.Fail ("installed backup does not show its messages outside the source tree");
+         end if;
+      end;
+   end if;
 
    if Ada.Directories.Exists (Package_Prefix) then
       Project_Tools.Files.Delete_Tree (Package_Prefix);

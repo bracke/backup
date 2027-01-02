@@ -3070,6 +3070,10 @@ begin
       pragma Assert (Dir /= "");
       pragma Assert (Accounts.Save (Path, "test-only", Item, Diagnostic));
       pragma Assert (Accounts.Refreshed (Item) and then Length (Diagnostic) = 0);
+      --  What a crash during a save leaves must not block later saves.
+      Project_Tools.Files.Write_Raw_File (Path & ".new", "partial");
+      pragma Assert (Accounts.Save (Path, "test-only", Item, Diagnostic, Replacing => True));
+      Ada.Directories.Delete_File (Path & ".new");
       pragma Assert (not Accounts.Save (Path, "different", Item, Diagnostic));
       pragma Assert (Length (Diagnostic) > 0);
       pragma Assert (not Accounts.Load (Path, "different", Item, Diagnostic));

@@ -33,6 +33,7 @@ procedure Backup_Verify_Tests is
    use type Backup.Zip.Write_Result;
    use type Backup.Paths.Validation_Status;
    use type Zlib.Status_Code;
+   use type Zlib.Byte_Array;
    use type CryptoLib.Errors.Status;
 
    Failures : Natural := 0;
@@ -626,12 +627,13 @@ procedure Backup_Verify_Tests is
      (Path    : String;
       Name    : String;
       Content : String;
-      Mode    : Zlib.Compression_Mode)
+      Mode    : Zlib.Compression_Mode;
+      Trailer : Zlib.Byte_Array := [1 .. 0 => 0])
    is
       Compress_Status : Zlib.Status_Code := Zlib.Ok;
       Plain           : constant Zlib.Byte_Array := Zlib_Bytes (Content);
       Deflated        : constant Zlib.Byte_Array :=
-        Zlib.Deflate_Raw (Plain, Mode, Compress_Status);
+        Zlib.Deflate_Raw (Plain, Mode, Compress_Status) & Trailer;
       Name_Len        : constant Unsigned_16 := Unsigned_16 (Name'Length);
       Comp_Len        : constant Unsigned_32 := Unsigned_32 (Deflated'Length);
       Uncomp_Len      : constant Unsigned_32 := Unsigned_32 (Plain'Length);
@@ -1092,6 +1094,23 @@ begin
    Verify_OK
      (Root & "/zlib-dynamic-raw-deflate.zip",
       "ZIP method 8 accepts zlib dynamic-Huffman raw deflate");
+
+   --  The stream fills exactly one read, so that the extra bytes come with the next.
+   Write_Raw_Deflate_Zip
+     (Root & "/deflate-trailer.zip", "trailer.txt", [1 .. 16_379 => 'x'], Zlib.Stored,
+      Trailer => [1 .. 10 => 0]);
+   declare
+      Report : Backup.Verify.Verification_Report;
+      Result : constant Backup.Verify.Verify_Status :=
+        Backup.Verify.Verify_Archive (Root & "/deflate-trailer.zip", Report, Diagnostic);
+   begin
+      Check (Result = Backup.Verify.Verify_Deflate_Invalid,
+             "data after a deflate stream is rejected: " & Result'Image);
+   end;
+   Write_Raw_Deflate_Zip
+     (Root & "/deflate-full-read.zip", "full.txt", [1 .. 16_379 => 'x'], Zlib.Stored);
+   Verify_OK
+     (Root & "/deflate-full-read.zip", "a deflate stream may end with a full read");
 
    declare
       No_Sig : constant String := Root & "/descriptor-no-signature.zip";

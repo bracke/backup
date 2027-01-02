@@ -631,10 +631,23 @@ package body Proton_Drive.Accounts is
 
    function Safe_ID (Value : String) return Boolean renames Valid_Revision_ID;
 
+   --  A new name beside Path. A fixed one would block every later save if a
+   --  crash left its file behind.
+   function Temporary_Name (Path : String) return String is
+      Random : CryptoLib.Random.Random_Source;
+      Bytes  : Ada.Streams.Stream_Element_Array (1 .. 16);
+   begin
+      CryptoLib.Random.Initialize_Production (Random);
+      if CryptoLib.Random.Fill (Random, Bytes) /= CryptoLib.Errors.Ok then
+         raise Invalid_Response;
+      end if;
+      return Path & ".new." & SHA256_Hex (From_Bytes (Bytes)) (1 .. 16);
+   end Temporary_Name;
+
    --  Publish a complete checkpoint or verified public certificate without replacing another file.
    function Store_Exclusive (Path, Sealed : String) return Boolean is
       use GNAT.OS_Lib;
-      Temp : constant String := Path & ".new";
+      Temp : constant String := Temporary_Name (Path);
       Output : File_Descriptor := Invalid_FD;
       Created, OK : Boolean := False;
    begin
@@ -4149,7 +4162,7 @@ package body Proton_Drive.Accounts is
       Replacing : Boolean := False) return Boolean
    is
       use GNAT.OS_Lib;
-      Temp : constant String := Path & ".new";
+      Temp : constant String := Temporary_Name (Path);
       Random : CryptoLib.Random.Random_Source;
       Salt : Salt_Buffer;
       Nonce : Nonce_Buffer;

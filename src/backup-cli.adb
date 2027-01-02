@@ -3470,13 +3470,28 @@ package body Backup.CLI is
       then
          return (if Proton_Services.Run (Arguments.Element (2), Advanced => Arguments.Last_Index = 3)
                  then Success else Failure);
-      elsif not Arguments.Is_Empty and then Arguments.First_Element = "--job-schedule" then
-         if Arguments.Last_Index /= 3 then
-            Emit_Error ("--job-schedule requires COMMAND and JOB_FILE", Wants_JSON_Errors (Arguments));
-            return Failure;
-         end if;
-         return (if Backup.Job_Schedules.Run (Arguments.Element (2), Arguments.Element (3))
-                 then Success else Failure);
+      elsif (for some Arg of Arguments => Arg = "--job-schedule") then
+         declare
+            As_JSON : constant Boolean := Wants_JSON_Errors (Arguments);
+            Words   : String_Vectors.Vector;
+
+            procedure Complain (Text : String) is
+            begin
+               Emit_Error (Text, As_JSON);
+            end Complain;
+         begin
+            for Arg of Arguments loop
+               if Arg /= "--json-errors" then
+                  Words.Append (Arg);
+               end if;
+            end loop;
+            if Words.Last_Index /= 3 or else Words.First_Element /= "--job-schedule" then
+               Complain ("--job-schedule requires COMMAND and JOB_FILE");
+               return Failure;
+            end if;
+            return (if Backup.Job_Schedules.Run (Words.Element (2), Words.Element (3), Complain'Access)
+                    then Success else Failure);
+         end;
       elsif Arguments.Last_Index = 2 and then Arguments.First_Element in "--sync-pause" | "--sync-resume" then
          if Proton_Trees.Pause (Arguments.Element (2), Arguments.First_Element = "--sync-pause") then
             return Success;

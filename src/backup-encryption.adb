@@ -7,6 +7,7 @@ with Ada.Text_IO;
 with Interfaces;
 with Backup.GCM;
 with Backup.Platform;
+with Backup.Private_Files;
 with CryptoLib.BCrypt_PBKDF;
 with CryptoLib.Constant_Time;
 with CryptoLib.Errors;
@@ -840,6 +841,10 @@ package body Backup.Encryption is
                   end if;
 
                   begin
+                     if not Backup.Private_Files.Reserve (Plaintext_Path) then
+                        return Fail
+                          ("could not write file: " & Plaintext_Path, Envelope_Write_Failed);
+                     end if;
                      Create (Output, Out_File, Plaintext_Path, Form => "shared=no");
                      if not Process (Decrypt => True) then
                         return Fail

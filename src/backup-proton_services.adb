@@ -284,6 +284,8 @@ package body Backup.Proton_Services is
               "<Principals><Principal id=""Owner""><UserId>" & User & "</UserId>" &
               "<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" &
               "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" &
+              "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" &
+              "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" &
               "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>" &
               "<Actions Context=""Owner""><Exec><Command>" & XML (Host.Executable_Path) &
               "</Command><Arguments>--sync-tree --native " & Arg (FS.Full_Name (Session)) &

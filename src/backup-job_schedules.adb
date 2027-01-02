@@ -120,6 +120,9 @@ package body Backup.Job_Schedules is
       & "ExecStart=""" & Unit_Text (To_String (Item.Program)) & """ --run-job """
       & Unit_Text (To_String (Item.Job_File)) & """" & LF);
 
+   function Divides_Day (Hours : Positive) return Boolean is
+     (Hours <= 24 and then 24 mod Hours = 0);
+
    function Timer_Definition (Item : Registration) return String is
       When_Due : constant Timing := Timing_Of (To_String (Item.Schedule));
    begin
@@ -129,9 +132,10 @@ package body Backup.Job_Schedules is
         & (if When_Due.Daily then
               "OnCalendar=*-*-* " & Two_Digits (When_Due.Hour) & ":" & Two_Digits (When_Due.Minute) & ":00" & LF
               & "Persistent=true" & LF
-           elsif When_Due.Every <= 24 and then 24 mod When_Due.Every = 0 then
+           elsif Divides_Day (When_Due.Every) then
               --  Calendar times let systemd catch up on a run missed while off.
-              "OnCalendar=*-*-* 00/" & Decimal (When_Due.Every) & ":00:00" & LF
+              "OnCalendar=*-*-* " & (if When_Due.Every = 24 then "00" else "00/" & Decimal (When_Due.Every))
+              & ":00:00" & LF
               & "Persistent=true" & LF
            else
               "OnStartupSec=10min" & LF
@@ -145,17 +149,38 @@ package body Backup.Job_Schedules is
 
       function Text (Value : Unbounded_String) return String is
         ("<string>" & XML (To_String (Value)) & "</string>");
+      --  One start time, or one for every Nth hour of the day.
+      function Start_Times return String is
+         Result : Unbounded_String;
+
+         procedure Add (Hour, Minute : Natural) is
+         begin
+            Append (Result, "<dict><key>Hour</key><integer>" & Decimal (Hour)
+                    & "</integer><key>Minute</key><integer>" & Decimal (Minute) & "</integer></dict>");
+         end Add;
+      begin
+         if When_Due.Daily then
+            Add (When_Due.Hour, When_Due.Minute);
+            return To_String (Result);
+         end if;
+         for Run_Number in 0 .. 24 / When_Due.Every - 1 loop
+            Add (Run_Number * When_Due.Every, 0);
+         end loop;
+         return "<array>" & To_String (Result) & "</array>";
+      end Start_Times;
    begin
       return "<?xml version=""1.0"" encoding=""UTF-8""?>" & LF
         & "<plist version=""1.0""><dict><key>Label</key>" & Text (Item.Name) & LF
         & "<key>ProgramArguments</key><array>" & Text (Item.Program)
         & "<string>--run-job</string>" & Text (Item.Job_File) & "</array>" & LF
         & "<key>WorkingDirectory</key>" & Text (Item.Directory) & LF
-        & (if When_Due.Daily then
-              "<key>StartCalendarInterval</key><dict><key>Hour</key><integer>" & Decimal (When_Due.Hour)
-              & "</integer><key>Minute</key><integer>" & Decimal (When_Due.Minute) & "</integer></dict>"
+        & (if When_Due.Daily or else Divides_Day (When_Due.Every) then
+              "<key>StartCalendarInterval</key>" & Start_Times
            else
-              "<key>StartInterval</key><integer>" & Decimal (When_Due.Every * 3_600) & "</integer>") & LF
+              --  launchd counts an interval from each login, so a long one might
+              --  never pass. Run at login too.
+              "<key>RunAtLoad</key><true/><key>StartInterval</key><integer>"
+              & Decimal (When_Due.Every * 3_600) & "</integer>") & LF
         & "</dict></plist>" & LF;
    end Launch_Agent;
 
@@ -317,12 +342,15 @@ package body Backup.Job_Schedules is
                     Proc.Argument ("/TN"), Proc.Argument (Name)]),
          when Host.Unsupported => False);
 
-   procedure Complain (Text : String) is
+   procedure Warn (Text : String) is
    begin
       Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, Text);
-   end Complain;
+   end Warn;
 
-   function Run (Command, Job_File : String) return Boolean is
+   function Run
+     (Command, Job_File : String;
+      Complain          : not null access procedure (Text : String)) return Boolean
+   is
       Name       : constant String := Registration_Name (Job_File);
       Job        : Backup.Jobs.Job_Configuration;
       Diagnostic : Unbounded_String;
@@ -357,8 +385,8 @@ package body Backup.Job_Schedules is
          Complain ("A scheduled job cannot ask for a password. Use password_file in the job file.");
          return False;
       elsif Job.Password.Kind = Backup.Encryption.Password_Env then
-         Complain ("Warning: the scheduler does not see variables set in this terminal. Use password_file, or set "
-                   & To_String (Job.Password.Value) & " for the scheduler.");
+         Warn ("Warning: the scheduler does not see variables set in this terminal. Use password_file, or set "
+               & To_String (Job.Password.Value) & " for the scheduler.");
       end if;
 
       Item :=

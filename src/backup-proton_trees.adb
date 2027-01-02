@@ -205,10 +205,18 @@ package body Backup.Proton_Trees is
       Saved_List : constant String := Queue & ".listing";
       Complete, Restored : Boolean := False;
 
+      --  A crash can leave a file that was never published. The state folder is
+      --  locked, so no other run is writing it.
+      function Clear_Leftover (Temp : String) return Boolean is
+        (Paths.Entry_Is_Absent (Temp)
+         or else (not Paths.Is_Link (Temp)
+                  and then FS.Kind (Temp) = FS.Ordinary_File
+                  and then Paths.Delete_File (Temp)));
+
       procedure Publish (Path, Value : String) is
          Temp : constant String := Path & ".new";
       begin
-         if not Paths.Entry_Is_Absent (Temp) or else Paths.Is_Link (Path) then
+         if not Clear_Leftover (Temp) or else Paths.Is_Link (Path) then
             raise FS.Use_Error;
          end if;
          Files.Write_Raw_File (Temp, Value);
@@ -1161,7 +1169,7 @@ package body Backup.Proton_Trees is
                return;
             end if;
             if Length (Digest) /= 64 or else not Native.Valid_Revision_ID (ID)
-              or else not Paths.Entry_Is_Absent (Temp)
+              or else not Clear_Leftover (Temp)
             then
                Stop ("Cannot record sync state for " & Name);
             end if;

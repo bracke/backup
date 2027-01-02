@@ -289,7 +289,7 @@ package body Backup.Zip_Payloads is
                raise Corrupt_Payload with "deflate data ends early";
             end if;
          end loop;
-         if In_First <= In_Last then
+         if In_First <= In_Last or else Remaining > 0 then
             raise Corrupt_Payload with "data follows the deflate stream";
          end if;
          Zlib.Close (Filter);

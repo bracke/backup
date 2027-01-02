@@ -199,11 +199,12 @@ backup --job-schedule remove backup.conf
 `schedule`, moving the program or moving the job file; remove the schedule before
 moving the job file. Other changes to the job file need no new installation.
 `install` accepts intervals of up to 744 hours.
+Add `--json-errors` to get errors as JSON.
 
 | System | What is installed | Missed runs |
 | --- | --- | --- |
 | Linux | `backup-job-NAME.service` and `.timer` in `~/.config/systemd/user` | Made up at the next start, for daily jobs and intervals of 1, 2, 3, 4, 6, 8, 12 or 24 hours. These run at fixed times of the day. Other intervals run 10 minutes after login and then every N hours. |
-| macOS | `backup-job-NAME.plist` in `~/Library/LaunchAgents` | A daily run missed during sleep starts on wake. One missed while switched off is skipped. |
+| macOS | `backup-job-NAME.plist` in `~/Library/LaunchAgents` | Daily jobs and intervals of 1, 2, 3, 4, 6, 8, 12 or 24 hours run at fixed times of the day. A run missed during sleep starts on wake. One missed while switched off is skipped. Other intervals run at each login, also right after `install`, and then every N hours. |
 | Windows | Task `backup-job-NAME` | Made up as soon as possible. |
 
 - Jobs run only while you are logged in. On Linux, `loginctl enable-linger` lifts

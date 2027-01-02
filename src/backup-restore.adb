@@ -11,6 +11,7 @@ with Hostkit.Fs;
 with Backup.Deltas;
 with Backup.Encryption;
 with Backup.Platform;
+with Backup.Private_Files;
 with Backup.Restore_Syntax;
 with Backup.Zip_Images;
 with Backup.Zip_Payloads;
@@ -1081,6 +1082,15 @@ package body Backup.Restore is
                            Report.Status := Restore_Read_Error;
                            Cleanup_Temporary;
                            return Restore_Read_Error;
+                        end if;
+                        --  A file that only its owner may read must not be open to others
+                        --  while it is written. Its mode is set at the end.
+                        if Shift_Right (Item.External_Attrs, 16) /= 0
+                          and then (Shift_Right (Item.External_Attrs, 16) and 8#077#) = 0
+                          and then not Ada.Directories.Exists (Dest)
+                          and then not Backup.Private_Files.Reserve (Dest)
+                        then
+                           raise Use_Error;
                         end if;
                         Create (Output_File, Out_File, Dest, Form => "shared=no");
                         declare

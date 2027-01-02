@@ -800,6 +800,9 @@ begin
       Write_File (Marker, "running" & ASCII.LF);
       Write_File (Root & "/crash-000001.zip.phase19-writing.zip.0", "part");
       Write_File (Root & "/crash-000001.zip.phase19-plain.zip.0", "secret");
+      Ensure_Directory (Root & "/crash-000001.zip.phase19-plain.zip.0.member.0");
+      Write_File (Root & "/crash-000001.zip.phase19-plain.zip.0.member.0/content", "secret");
+      Ensure_Directory (Root & "/other.zip.member.0");
       Write_File (Root & "/crash-000001.zip.delta-decrypted.zip.12", "secret");
       Write_File (Root & "/other.zip.phase19-plain.zip.0", "not ours");
       Write_File (Root & "/crash-000001.zip.phase19-plain.zip.0.txt", "not ours");
@@ -823,12 +826,14 @@ begin
       Write_Job ("");
       Status := Backup.Jobs.Execute (Crash_Job, Diagnostic => Diagnostic);
       Check (Status = Backup.Jobs.Job_Ok
-             and then Index (Diagnostic, "previous run did not finish; removed 3 temporary files") /= 0,
+             and then Index (Diagnostic, "previous run did not finish; removed 4 temporary files") /= 0,
              "the run after a crash recovers: " & To_String (Diagnostic));
       Check (Ada.Directories.Exists (Root & "/crash-000001.zip")
              and then not Ada.Directories.Exists (Marker)
              and then not Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-writing.zip.0")
              and then not Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-plain.zip.0")
+             and then not Ada.Directories.Exists (Root & "/crash-000001.zip.phase19-plain.zip.0.member.0")
+             and then Ada.Directories.Exists (Root & "/other.zip.member.0")
              and then not Ada.Directories.Exists (Root & "/crash-000001.zip.delta-decrypted.zip.12"),
              "recovery removes the marker and temporary files");
       Check (Ada.Directories.Exists (Root & "/other.zip.phase19-plain.zip.0")
@@ -908,10 +913,17 @@ begin
 
       Item.Schedule := To_Unbounded_String ("interval-hours:6");
       Has (Timer_Definition (Item), "OnCalendar=*-*-* 00/6:00:00", "six hour timer");
-      Has (Definition (Host.MacOS, Item), "<key>StartInterval</key><integer>21600</integer>", "six hour agent");
+      Has (Definition (Host.MacOS, Item),
+           "<key>StartCalendarInterval</key><array><dict><key>Hour</key><integer>0</integer>", "six hour agent");
+      Has (Definition (Host.MacOS, Item),
+           "<integer>18</integer><key>Minute</key><integer>0</integer></dict></array>", "six hour agent");
       Has (Definition (Host.Windows, Item), "<Interval>PT6H</Interval>", "six hour task");
       Item.Schedule := To_Unbounded_String ("interval-hours:36");
       Has (Timer_Definition (Item), "OnUnitActiveSec=36h", "36 hour timer");
+      Has (Definition (Host.MacOS, Item), "<key>RunAtLoad</key><true/>", "36 hour agent");
+      Has (Definition (Host.MacOS, Item), "<key>StartInterval</key><integer>129600</integer>", "36 hour agent");
+      Item.Schedule := To_Unbounded_String ("interval-hours:24");
+      Has (Timer_Definition (Item), "OnCalendar=*-*-* 00:00:00" & ASCII.LF, "24 hour timer");
 
       Item.Job_File := To_Unbounded_String ("/home/me/100%.conf");
       Check (Rejected (Host.Linux), "systemd specifier in a path is rejected");
@@ -925,8 +937,20 @@ begin
              "the registration name depends on the full path");
       Check (Index (To_Unbounded_String (Registration_Name (Root & "/a b.conf")), "backup-job-a-b-") = 1,
              "the registration name holds a safe file name");
-      Check (not Run ("status", Root & "/never-scheduled.conf"), "status of an unscheduled job fails");
-      Check (not Run ("install", Root & "/never-scheduled.conf"), "a missing job file is not scheduled");
+      declare
+         Messages : Unbounded_String;
+
+         procedure Note (Text : String) is
+         begin
+            Append (Messages, Text);
+         end Note;
+      begin
+         Check (not Run ("status", Root & "/never-scheduled.conf", Note'Access),
+                "status of an unscheduled job fails");
+         Messages := Null_Unbounded_String;
+         Check (not Run ("install", Root & "/never-scheduled.conf", Note'Access) and then Length (Messages) > 0,
+                "a missing job file is reported and not scheduled");
+      end;
    end;
 
    --  A job with deltas and deduplication does not store a renamed file again.

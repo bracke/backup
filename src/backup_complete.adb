@@ -29,10 +29,46 @@ procedure Backup_Complete is
       end;
    end Arg;
 
-   Word : constant String (1 .. Arg (2)'Length) := Arg (2);
+   --  Text with indexes that start at 1.
+   function From_One (Text : String) return String is
+      Result : constant String (1 .. Text'Length) := Text;
+   begin
+      return Result;
+   end From_One;
+
+   --  Bash splits words at '=', so after --name= it passes neither the option
+   --  nor the '=' with the word. Its command line up to the cursor has both.
+   function Split_Option return String is
+      package Env renames Ada.Environment_Variables;
+      Line  : constant String := Env.Value ("COMP_LINE", "");
+      Point : constant String := Env.Value ("COMP_POINT", "");
+      Last  : Natural := Line'Last;
+      First : Positive;
+   begin
+      if PowerShell or else CLI.Argument_Count /= 3 or else Line = "" then
+         return "";
+      end if;
+      if Point /= "" and then Point'Length < 9 and then (for all C of Point => C in '0' .. '9') then
+         Last := Natural'Min (Last, Natural'Value (Point));
+      end if;
+      First := Last + 1;
+      while First > 1 and then Line (First - 1) /= ' ' loop
+         First := First - 1;
+      end loop;
+      return (if Last - First >= 2 and then Line (First .. First + 1) = "--"
+                and then Arg (2) /= Line (First .. Last)
+              then Line (First .. Last) else "");
+   end Split_Option;
+
+   Whole : constant String := From_One (Split_Option);
+   Equals : constant Natural := Ada.Strings.Fixed.Index (Whole, "=");
+   Word : constant String :=
+     From_One (if Equals > 0 then Whole (Equals + 1 .. Whole'Last) else Arg (2));
    Split : constant Natural := Ada.Strings.Fixed.Index (Word, "=");
    Inline : constant Boolean := Split > 2 and then Word (1 .. 2) = "--";
-   Key : constant String := (if Inline then Word (1 .. Split - 1) else Arg (3));
+   Key : constant String :=
+     (if Equals > 0 then Whole (Whole'First .. Equals - 1)
+      elsif Inline then Word (Word'First .. Split - 1) else Arg (3));
    Lead : constant String := (if Inline then Word (1 .. Split) else "");
    Prefix : constant String := Word (Lead'Length + 1 .. Word'Last);
    Has_Value : Boolean := False;

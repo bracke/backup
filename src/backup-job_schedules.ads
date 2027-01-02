@@ -38,7 +38,9 @@ package Backup.Job_Schedules is
    function Timer_Definition (Item : Registration) return String;
    --  The systemd timer that starts the service.
 
-   function Run (Command, Job_File : String) return Boolean;
+   function Run
+     (Command, Job_File : String;
+      Complain          : not null access procedure (Text : String)) return Boolean;
    --  Carry out preview, install, status or remove, and report on the terminal.
 
 end Backup.Job_Schedules;

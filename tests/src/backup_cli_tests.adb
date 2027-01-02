@@ -4,6 +4,7 @@ with Ada.Directories;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 
+with GNAT.String_Split;
 with Hostkit;
 with Hostkit.Process;
 
@@ -176,7 +177,9 @@ procedure Backup_CLI_Tests is
          then Project_Tools.Files.Read_Raw_File (Path)
          else "");
    begin
-      Args.Append (To_Unbounded_String (Argument));
+      for Word of GNAT.String_Split.Create (Argument, " ", GNAT.String_Split.Multiple) loop
+         Args.Append (To_Unbounded_String (Word));
+      end loop;
       Outcome :=
         Hostkit.Process.Run_Captured
           (Program     => Backup_Binary_Path,
@@ -234,6 +237,12 @@ procedure Backup_CLI_Tests is
            (Index (Output, "missing output ZIP path") /= 0,
             "binary json-errors smoke emits diagnostic message");
       end if;
+
+      Run_Backup ("--job-schedule install no-such-job.conf --json-errors", Output_Path, Success, Return_Code, Output);
+      Check (Success and then Return_Code /= 0
+             and then Index (Output, """format"":""backup-error-v1""") /= 0
+             and then Index (Output, "could not open job configuration") /= 0,
+             "--job-schedule reports errors as JSON: " & To_String (Output));
    end Expect_JSON_Error_Runtime;
 
    Temp_Dir : constant String := "backup_phase1_cli_tests_tmp";

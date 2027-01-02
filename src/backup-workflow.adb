@@ -15,6 +15,7 @@ with Backup.Incremental;
 with Backup.Manifest;
 with Backup.Metadata;
 with Backup.Paths;
+with Backup.Private_Files;
 with Backup.Restore;
 with Backup.Remote;
 with Backup.Scanner;
@@ -256,6 +257,9 @@ package body Backup.Workflow is
                   Size   : Interfaces.Unsigned_64 := 0;
                   Status : Zlib.Status_Code := Zlib.Ok;
                begin
+                  if not Backup.Private_Files.Reserve (Temp_Path) then
+                     raise Ada.Streams.Stream_IO.Use_Error;
+                  end if;
                   Ada.Streams.Stream_IO.Create
                     (Output, Ada.Streams.Stream_IO.Out_File, Temp_Path, Form => "shared=no");
                   Opened := True;
@@ -1298,8 +1302,11 @@ package body Backup.Workflow is
                 (To_String (Config.Output_Path), ".phase19-encrypted.tmp");
             Envelope_Status : Backup.Encryption.Envelope_Status;
          begin
-            Zip_Status := Backup.Zip.Create_Archive
-              (Plain_Path, Zip_Entries, Backup.Deltas.Expected_Content (Index));
+            Zip_Status :=
+              (if Backup.Private_Files.Reserve (Plain_Path) then
+                  Backup.Zip.Create_Archive
+                    (Plain_Path, Zip_Entries, Backup.Deltas.Expected_Content (Index))
+               else Backup.Zip.Write_Output_Error);
             if Zip_Status /= Backup.Zip.Write_Ok then
                Release_Prepared_Payloads;
                Delete_If_Exists (Plain_Path);

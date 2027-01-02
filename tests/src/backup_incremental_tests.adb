@@ -20,6 +20,7 @@ with Backup.Encryption;
 with Backup.Incremental;
 with Backup.Manifest;
 with Backup.Paths;
+with Backup.Private_Files;
 with Backup.Scanner;
 with Backup.Workflow;
 with Backup.Zip;
@@ -30,6 +31,7 @@ procedure Backup_Incremental_Tests is
    use Interfaces;
    use type Ada.Streams.Stream_Element_Offset;
    use type Backup.Deltas.Read_Status;
+   use type Backup.Encryption.Envelope_Status;
    use type Backup.Paths.Validation_Status;
    use type GNAT.OS_Lib.OS_Time;
    use type Backup.Workflow.Execution_Status;
@@ -1489,6 +1491,51 @@ procedure Backup_Incremental_Tests is
       end if;
    end Test_Times_And_Modes;
 
+   --  Files that hold unencrypted content for a while are their owner's alone.
+   procedure Test_Private_Files is
+      Dir    : constant String := Root & "/private";
+      Secret : constant String := Dir & "/password.txt";
+      Plain  : constant String := Dir & "/plain.zip";
+      Methods : constant array (1 .. 4) of Unbounded_String :=
+        [+"deflate", +"bzip2", +"lzma", +"zstd"];
+
+      function Is_Private (Path : String) return Boolean renames Hostkit.Metadata.Private_To_Current_User;
+   begin
+      Ada.Directories.Create_Path (Dir & "/src");
+      Write_Text (Dir & "/src/a.txt", "content");
+      Write_Text (Secret, "correct horse");
+      Write_Text (Dir & "/open", "old");
+      Check (Backup.Private_Files.Reserve (Dir & "/open") and then Is_Private (Dir & "/open")
+             and then Read_Text (Dir & "/open") = "",
+             "a private file replaces one that is there");
+      Write_Text (Dir & "/open", "new");
+      Check (Is_Private (Dir & "/open"), "writing a reserved file keeps it private");
+
+      for Method of Methods loop
+         Check
+           (Run ([+("--compression=" & To_String (Method)), +"--encrypt", +"--password-file", +Secret,
+                  +(Dir & "/" & To_String (Method) & ".benc"), +(Dir & "/src")])
+            and then Run ([+"--verify", +(Dir & "/" & To_String (Method) & ".benc"), +"--password-file", +Secret]),
+            "encrypted " & To_String (Method) & " archive: " & To_String (Message));
+      end loop;
+      Check
+        (Backup.Encryption.Decrypt_File
+           (Dir & "/deflate.benc", Plain,
+            (Kind => Backup.Encryption.Password_File, Value => +Secret), Message)
+         = Backup.Encryption.Envelope_Ok
+         and then Is_Private (Plain),
+         "a decrypted archive is private: " & To_String (Message));
+
+      declare
+         Folder : constant String := Backup.Private_Files.Work_Folder (Dir & "/src/a.txt");
+         Second : constant String := Backup.Private_Files.Work_Folder (Dir & "/src/a.txt");
+      begin
+         Check (Folder = Dir & "/src/a.txt.member.0" and then Second = Dir & "/src/a.txt.member.1"
+                and then Is_Private (Folder),
+                "a work folder is private and never one that is there");
+      end;
+   end Test_Private_Files;
+
 begin
    Ensure_Clean_Root;
    Test_Archive_Planning;
@@ -1499,6 +1546,7 @@ begin
    Test_Delta_Chain;
    Test_Links_Copies_And_Holes;
    Test_Times_And_Modes;
+   Test_Private_Files;
 
    if Failures = 0 then
       Ada.Text_IO.Put_Line ("backup incremental tests passed");

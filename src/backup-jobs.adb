@@ -16,6 +16,7 @@ with Backup.Jobs_Syntax;
 with Backup.Jobs_Retention_Syntax;
 with Backup.Workflow;
 with Backup.Paths;
+with Backup.Private_Files;
 
 package body Backup.Jobs is
    use Ada.Strings.Unbounded;
@@ -2124,8 +2125,6 @@ package body Backup.Jobs is
       Folder : constant String := Directory_Of (Output);
 
       function Is_Leftover (Name : String) return Boolean is
-         Member : constant String := ".member";
-
          function Matches (Suffix : String) return Boolean is
             Start : constant Natural := Ada.Strings.Fixed.Index (Name, Suffix);
          begin
@@ -2139,10 +2138,7 @@ package body Backup.Jobs is
                 (for all Ch of Name (Start + Suffix'Length .. Name'Last) => Ch in '0' .. '9');
          end Matches;
       begin
-         return (Name'Length > Member'Length
-                 and then Name (Name'Last - Member'Length + 1 .. Name'Last) = Member
-                 and then Is_Leftover (Name (Name'First .. Name'Last - Member'Length)))
-           or else Matches (".phase19-writing.zip.")
+         return Matches (".phase19-writing.zip.")
            or else Matches (".phase19-plain.zip.")
            or else Matches (".phase19-encrypted.tmp.")
            or else Matches (".phase19-decrypted.zip.")
@@ -2150,6 +2146,16 @@ package body Backup.Jobs is
            or else Matches (".catalog-decrypted.zip.")
            or else Matches (".prepared-deflate.tmp.");
       end Is_Leftover;
+
+      --  A folder that compressed a member of such a file.
+      function Is_Work_Folder (Name : String) return Boolean is
+         Suffix : constant String := Backup.Private_Files.Folder_Suffix;
+         Start  : constant Natural := Ada.Strings.Fixed.Index (Name, Suffix, Ada.Strings.Backward);
+      begin
+         return Start > Name'First and then Is_Leftover (Name (Name'First .. Start - 1))
+           and then Start + Suffix'Length <= Name'Last
+           and then (for all Ch of Name (Start + Suffix'Length .. Name'Last) => Ch in '0' .. '9');
+      end Is_Work_Folder;
 
       Search : Ada.Directories.Search_Type;
       Item   : Ada.Directories.Directory_Entry_Type;
@@ -2160,10 +2166,14 @@ package body Backup.Jobs is
          return 0;
       end if;
       Ada.Directories.Start_Search
-        (Search, Folder, "", [Ada.Directories.Ordinary_File => True, others => False]);
+        (Search, Folder, "",
+         [Ada.Directories.Ordinary_File | Ada.Directories.Directory => True, others => False]);
       while Ada.Directories.More_Entries (Search) loop
          Ada.Directories.Get_Next_Entry (Search, Item);
-         if Is_Leftover (Ada.Directories.Simple_Name (Item)) then
+         if (if Ada.Directories."=" (Ada.Directories.Kind (Item), Ada.Directories.Directory)
+             then Is_Work_Folder (Ada.Directories.Simple_Name (Item))
+             else Is_Leftover (Ada.Directories.Simple_Name (Item)))
+         then
             Names.Append
               (Managed_Backup'
                  (Path   => To_Unbounded_String (Ada.Directories.Full_Name (Item)),
@@ -2172,7 +2182,12 @@ package body Backup.Jobs is
       end loop;
       Ada.Directories.End_Search (Search);
       for Name of Names loop
-         if Hostkit.Fs.Delete_File (To_String (Name.Path)) then
+         if Is_Work_Folder (Ada.Directories.Simple_Name (To_String (Name.Path)))
+           and then not Hostkit.Fs.Is_Link (To_String (Name.Path))
+         then
+            Ada.Directories.Delete_Tree (To_String (Name.Path));
+            Count := Count + 1;
+         elsif Hostkit.Fs.Delete_File (To_String (Name.Path)) then
             Count := Count + 1;
          end if;
       end loop;

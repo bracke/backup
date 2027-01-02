@@ -9,6 +9,7 @@ with GNAT.OS_Lib;
 with Zlib;
 
 with Backup.Platform;
+with Backup.Private_Files;
 
 package body Backup.Zip is
 
@@ -817,18 +818,24 @@ package body Backup.Zip is
         Zlib.ZIP_External_Method_Name (Requested_Method);
       --  The size comes before the content for LZMA, so the content is
       --  compressed into a file of its own first.
-      Payload_Path : constant String := Ada.Streams.Stream_IO.Name (Output) & ".member";
+      Folder       : constant String :=
+        Backup.Private_Files.Work_Folder (Ada.Streams.Stream_IO.Name (Output));
+      Payload_Path : constant String := Folder & "/content";
 
       procedure Delete_Payload is
       begin
-         if Ada.Directories.Exists (Payload_Path) then
-            Ada.Directories.Delete_File (Payload_Path);
+         if Folder /= "" then
+            Ada.Directories.Delete_Tree (Folder);
          end if;
       exception
          when Ada.Directories.Name_Error | Ada.Directories.Use_Error =>
             null;
       end Delete_Payload;
    begin
+      if Folder = "" then
+         Compressed_Size := 0;
+         return Write_Output_Error;
+      end if;
       Zlib.Compress_ZIP_External_File_To_File
         (Input_Path        => Backup.Paths.To_String (Path),
          Output_Path       => Payload_Path,

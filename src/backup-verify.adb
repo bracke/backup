@@ -1,11 +1,6 @@
 with Ada.Exceptions;
 with Ada.Streams;
 with Ada.Strings.Fixed;
-with CryptoLib.Ciphers;
-with Backup.Checksums;
-with CryptoLib.Checksums;
-with CryptoLib.Errors;
-with CryptoLib.Macs;
 with Zlib;
 
 with Backup.Incremental_Syntax;
@@ -14,14 +9,15 @@ with Backup.Path_Syntax;
 with Backup.Paths;
 with Backup.Zip_Syntax;
 with Backup.Zip_Images;
+with Backup.Zip_Payloads;
 
 package body Backup.Verify is
    Metadata_Extra_Id : constant Interfaces.Unsigned_16 := 16#BACE#;
    use Ada.Streams;
    use Ada.Strings.Unbounded;
    use Interfaces;
-   use type Zlib.Status_Code;
-   use type CryptoLib.Errors.Status;
+   use Backup.Zip_Images;
+   use Backup.Zip_Payloads;
    use type Backup.Paths.Validation_Status;
 
    type Central_Entry is record
@@ -392,85 +388,36 @@ package body Backup.Verify is
       end;
    end Manifest_Entry_Matches;
 
-   function U16_At
-     (Data : Stream_Element_Array;
-      Pos  : Stream_Element_Offset)
-      return Unsigned_16
-   is
-   begin
-      return Unsigned_16 (Data (Pos))
-        or Shift_Left (Unsigned_16 (Data (Pos + 1)), 8);
-   end U16_At;
-
-   function U32_At
-     (Data : Stream_Element_Array;
-      Pos  : Stream_Element_Offset)
-      return Unsigned_32
-   is
-   begin
-      return Unsigned_32 (Data (Pos))
-        or Shift_Left (Unsigned_32 (Data (Pos + 1)), 8)
-        or Shift_Left (Unsigned_32 (Data (Pos + 2)), 16)
-        or Shift_Left (Unsigned_32 (Data (Pos + 3)), 24);
-   end U32_At;
-
-   function U64_At
-     (Data : Stream_Element_Array;
-      Pos  : Stream_Element_Offset)
-      return Unsigned_64
-   is
-   begin
-      return Unsigned_64 (U32_At (Data, Pos))
-        or Shift_Left (Unsigned_64 (U32_At (Data, Pos + 4)), 32);
-   end U64_At;
-
-   function Fits
-     (Data   : Stream_Element_Array;
-      Offset : Unsigned_64;
-      Count  : Unsigned_64)
-      return Boolean
-   is
-      Last_Index : constant Unsigned_64 := Unsigned_64 (Data'Last);
-   begin
-      if Offset = 0 then
-         return False;
-      end if;
-      if Count = 0 then
-         return Offset <= Last_Index + 1;
-      end if;
-      return Offset <= Last_Index and then Count - 1 <= Last_Index - Offset;
-   end Fits;
-
    function Pos_Of (Offset : Unsigned_64) return Stream_Element_Offset is
    begin
       return Stream_Element_Offset (Offset);
    end Pos_Of;
 
    function Find_EOCD
-     (Data : Stream_Element_Array)
+     (Data : Image)
       return Stream_Element_Offset
    is
       Start : Stream_Element_Offset;
    begin
-      if Data'Length < 22 then
+      if Data.Last < 22 then
          return 0;
       end if;
 
-      if Data'Last > 65_557 then
-         Start := Data'Last - 65_557;
+      if Data.Last > 65_557 then
+         Start := Data.Last - 65_557;
       else
-         Start := Data'First;
+         Start := 1;
       end if;
 
-      for Pos in reverse Start .. Data'Last - 3 loop
-         if Pos + 21 <= Data'Last
+      for Pos in reverse Start .. Data.Last - 3 loop
+         if Pos + 21 <= Data.Last
            and then U32_At (Data, Pos) = 16#0605_4B50#
          then
             declare
                Comment_Length : constant Unsigned_16 := U16_At (Data, Pos + 20);
             begin
                if Unsigned_64 (Pos + 22) + Unsigned_64 (Comment_Length)
-                 = Unsigned_64 (Data'Last) + 1
+                 = Unsigned_64 (Data.Last) + 1
                then
                   return Pos;
                end if;
@@ -508,7 +455,7 @@ package body Backup.Verify is
    end Directory_Archive_Name;
 
    procedure Parse_Metadata_Extra
-     (Data       : Stream_Element_Array;
+     (Data       : Image;
       First      : Stream_Element_Offset;
       Last       : Stream_Element_Offset;
       Has_Owner  : out Boolean;
@@ -562,7 +509,7 @@ package body Backup.Verify is
    end Parse_Metadata_Extra;
 
    function Bytes_To_String
-     (Data  : Stream_Element_Array;
+     (Data  : Image;
       First : Stream_Element_Offset;
       Last  : Stream_Element_Offset)
       return String
@@ -583,7 +530,7 @@ package body Backup.Verify is
    end Can_Stringify;
 
    procedure Parse_Zip64_Size_Extra
-     (Data            : Stream_Element_Array;
+     (Data            : Image;
       Extra_First     : Stream_Element_Offset;
       Extra_Last      : Stream_Element_Offset;
       Need_Uncomp     : Boolean;
@@ -678,390 +625,6 @@ package body Backup.Verify is
       end loop;
    end Parse_Zip64_Size_Extra;
 
-   function Bytes_To_Zlib
-     (Data  : Stream_Element_Array;
-      First : Stream_Element_Offset;
-      Last  : Stream_Element_Offset) return Zlib.Byte_Array
-   is
-   begin
-      if Last < First then
-         return [1 .. 0 => 0];
-      end if;
-
-      declare
-         Result : Zlib.Byte_Array (1 .. Natural (Last - First + 1));
-      begin
-         for I in Result'Range loop
-            Result (I) := Zlib.Byte (Data (First + Stream_Element_Offset (I - 1)));
-         end loop;
-         return Result;
-      end;
-   end Bytes_To_Zlib;
-
-   function Zlib_To_Bytes (Data : Zlib.Byte_Array) return Stream_Element_Array is
-   begin
-      if Data'Length = 0 then
-         return [1 .. 0 => 0];
-      end if;
-      declare
-         Result : Stream_Element_Array (1 .. Stream_Element_Offset (Data'Length));
-      begin
-         for I in Data'Range loop
-            Result (Stream_Element_Offset (I - Data'First + 1)) :=
-              Stream_Element (Data (I));
-         end loop;
-         return Result;
-      end;
-   end Zlib_To_Bytes;
-
-   function Zipcrypto_CRC32_Update
-     (Crc : Unsigned_32;
-      B   : Stream_Element)
-      return Unsigned_32
-   is
-      Value : Unsigned_32 := Crc xor Unsigned_32 (B);
-   begin
-      for Bit in 1 .. 8 loop
-         if (Value and 1) /= 0 then
-            Value := Shift_Right (Value, 1) xor 16#EDB8_8320#;
-         else
-            Value := Shift_Right (Value, 1);
-         end if;
-      end loop;
-      return Value;
-   end Zipcrypto_CRC32_Update;
-
-   type Zipcrypto_Keys is record
-      Key_0 : Unsigned_32 := 16#1234_5678#;
-      Key_1 : Unsigned_32 := 16#2345_6789#;
-      Key_2 : Unsigned_32 := 16#3456_7890#;
-   end record;
-
-   procedure Zipcrypto_Update_Keys
-     (Keys : in out Zipcrypto_Keys;
-      B    : Stream_Element)
-   is
-   begin
-      Keys.Key_0 := Zipcrypto_CRC32_Update (Keys.Key_0, B);
-      Keys.Key_1 := Keys.Key_1 + (Keys.Key_0 and 16#0000_00FF#);
-      Keys.Key_1 := Keys.Key_1 * 134775813 + 1;
-      Keys.Key_2 :=
-        Zipcrypto_CRC32_Update
-          (Keys.Key_2, Stream_Element (Shift_Right (Keys.Key_1, 24)));
-   end Zipcrypto_Update_Keys;
-
-   function Zipcrypto_Key_Byte (Keys : Zipcrypto_Keys) return Stream_Element is
-      Temp : constant Unsigned_32 := (Keys.Key_2 or 2) and 16#0000_FFFF#;
-   begin
-      return Stream_Element
-        (Shift_Right ((Temp * (Temp xor 1)) and 16#FFFF_FFFF#, 8)
-         and 16#0000_00FF#);
-   end Zipcrypto_Key_Byte;
-
-   function Zipcrypto_Initial_Keys (Password : String) return Zipcrypto_Keys is
-      Keys : Zipcrypto_Keys;
-   begin
-      for Ch of Password loop
-         Zipcrypto_Update_Keys (Keys, Stream_Element (Character'Pos (Ch)));
-      end loop;
-      return Keys;
-   end Zipcrypto_Initial_Keys;
-
-   function Zipcrypto_Check_Byte
-     (Crc32    : Unsigned_32;
-      Dos_Time : Unsigned_16;
-      Flags    : Unsigned_16)
-      return Stream_Element
-   is
-   begin
-      if (Flags and 8) /= 0 then
-         return Stream_Element (Shift_Right (Dos_Time, 8) and 16#00FF#);
-      else
-         return Stream_Element (Shift_Right (Crc32, 24) and 16#0000_00FF#);
-      end if;
-   end Zipcrypto_Check_Byte;
-
-   function Zipcrypto_Password_Matches
-     (Data       : Stream_Element_Array;
-      First      : Stream_Element_Offset;
-      Last       : Stream_Element_Offset;
-      Password   : String;
-      Check_Byte : Stream_Element)
-      return Boolean
-   is
-      Keys  : Zipcrypto_Keys := Zipcrypto_Initial_Keys (Password);
-      Plain : Stream_Element := 0;
-   begin
-      if Password'Length = 0 or else Last - First + 1 < 12 then
-         return False;
-      end if;
-
-      for Pos in First .. First + 11 loop
-         Plain := Data (Pos) xor Zipcrypto_Key_Byte (Keys);
-         Zipcrypto_Update_Keys (Keys, Plain);
-      end loop;
-      return Plain = Check_Byte;
-   exception
-      when others =>
-         return False;
-   end Zipcrypto_Password_Matches;
-
-   function Zipcrypto_Decrypt_Data
-     (Data     : Stream_Element_Array;
-      First    : Stream_Element_Offset;
-      Last     : Stream_Element_Offset;
-      Password : String)
-      return Stream_Element_Array
-   is
-      Plain_Len : constant Stream_Element_Offset := Last - First + 1 - 12;
-      Keys      : Zipcrypto_Keys := Zipcrypto_Initial_Keys (Password);
-      Plain     : Stream_Element;
-      Result    : Stream_Element_Array (1 .. Plain_Len);
-      Out_Pos   : Stream_Element_Offset := Result'First;
-   begin
-      for Pos in First .. Last loop
-         Plain := Data (Pos) xor Zipcrypto_Key_Byte (Keys);
-         Zipcrypto_Update_Keys (Keys, Plain);
-         if Pos >= First + 12 then
-            Result (Out_Pos) := Plain;
-            Out_Pos := Out_Pos + 1;
-         end if;
-      end loop;
-      return Result;
-   end Zipcrypto_Decrypt_Data;
-
-   function Validate_Deflate_Payload
-     (Data              : Stream_Element_Array;
-      Payload_First     : Stream_Element_Offset;
-      Payload_Last      : Stream_Element_Offset;
-      Expected_Uncomp   : Unsigned_64;
-      Computed_Crc      : out Unsigned_32;
-      Computed_Uncomp   : out Unsigned_64;
-      Content           : out Unbounded_String)
-      return Boolean
-   is
-      Status : Zlib.Status_Code := Zlib.Ok;
-   begin
-      Computed_Crc := 0;
-      Computed_Uncomp := 0;
-      Content := Null_Unbounded_String;
-
-      declare
-         Payload  : constant Zlib.Byte_Array :=
-           Bytes_To_Zlib (Data, Payload_First, Payload_Last);
-         Inflated : constant Zlib.Byte_Array := Zlib.Inflate_Raw (Payload, Status);
-      begin
-         if Status /= Zlib.Ok then
-            return False;
-         end if;
-         Computed_Uncomp := Unsigned_64 (Inflated'Length);
-         if Computed_Uncomp /= Expected_Uncomp then
-            return False;
-         end if;
-         Computed_Crc := Backup.Checksums.CRC32 (Inflated);
-         if Inflated'Length <= 1_000_000 then
-            for B of Inflated loop
-               Append (Content, Character'Val (Integer (B)));
-            end loop;
-         end if;
-         return True;
-      end;
-   exception
-      when others =>
-         Computed_Crc := 0;
-         Computed_Uncomp := 0;
-         Content := Null_Unbounded_String;
-         return False;
-   end Validate_Deflate_Payload;
-
-   type AES_Extra_Info is record
-      Present       : Boolean := False;
-      Valid         : Boolean := False;
-      Vendor_Version : Unsigned_16 := 0;
-      Strength      : Natural := 0;
-      Actual_Method : Unsigned_16 := 0;
-   end record;
-
-   function AES_Key_Length (Strength : Natural) return Natural is
-   begin
-      case Strength is
-         when 1 => return 16;
-         when 2 => return 24;
-         when 3 => return 32;
-         when others => return 0;
-      end case;
-   end AES_Key_Length;
-
-   function AES_Salt_Length (Strength : Natural) return Natural is
-   begin
-      case Strength is
-         when 1 => return 8;
-         when 2 => return 12;
-         when 3 => return 16;
-         when others => return 0;
-      end case;
-   end AES_Salt_Length;
-
-   function AES_Algorithm_Name (Strength : Natural) return String is
-   begin
-      case Strength is
-         when 1 => return "aes128";
-         when 2 => return "aes192";
-         when 3 => return "aes256";
-         when others => return "";
-      end case;
-   end AES_Algorithm_Name;
-
-   function Password_Bytes (Password : String) return Stream_Element_Array is
-      Result : Stream_Element_Array (1 .. Stream_Element_Offset (Password'Length));
-   begin
-      for I in Password'Range loop
-         Result (Stream_Element_Offset (I - Password'First + 1)) :=
-           Stream_Element (Character'Pos (Password (I)));
-      end loop;
-      return Result;
-   end Password_Bytes;
-
-   function First_Bytes_Match
-     (Left  : Stream_Element_Array;
-      Right : Stream_Element_Array;
-      Count : Natural) return Boolean
-   is
-   begin
-      if Left'Length < Stream_Element_Offset (Count)
-        or else Right'Length < Stream_Element_Offset (Count)
-      then
-         return False;
-      end if;
-      for I in 0 .. Count - 1 loop
-         if Left (Left'First + Stream_Element_Offset (I)) /=
-            Right (Right'First + Stream_Element_Offset (I))
-         then
-            return False;
-         end if;
-      end loop;
-      return True;
-   end First_Bytes_Match;
-
-   function Parse_AES_Extra
-     (Data  : Stream_Element_Array;
-      First : Stream_Element_Offset;
-      Last  : Stream_Element_Offset) return AES_Extra_Info
-   is
-      Pos : Stream_Element_Offset := First;
-   begin
-      if Last < First then
-         return (Present => False, Valid => False, others => <>);
-      end if;
-      while Pos + 3 <= Last loop
-         declare
-            Header_Id : constant Unsigned_16 := U16_At (Data, Pos);
-            Size      : constant Unsigned_16 := U16_At (Data, Pos + 2);
-            Body_Pos  : constant Stream_Element_Offset := Pos + 4;
-            Item_Last : constant Stream_Element_Offset :=
-              Body_Pos + Stream_Element_Offset (Size) - 1;
-         begin
-            if Item_Last > Last then
-               return (Present => Header_Id = 16#9901#, Valid => False, others => <>);
-            end if;
-            if Header_Id = 16#9901# then
-               if Size /= 7
-                 or else Character'Val (Data (Body_Pos + 2)) /= 'A'
-                 or else Character'Val (Data (Body_Pos + 3)) /= 'E'
-               then
-                  return (Present => True, Valid => False, others => <>);
-               end if;
-               declare
-                  Strength : constant Natural := Natural (Data (Body_Pos + 4));
-               begin
-                  return
-                    (Present        => True,
-                     Valid          => AES_Key_Length (Strength) /= 0,
-                     Vendor_Version => U16_At (Data, Body_Pos),
-                     Strength       => Strength,
-                     Actual_Method  => U16_At (Data, Body_Pos + 5));
-               end;
-            end if;
-            Pos := Item_Last + 1;
-         end;
-      end loop;
-      return (Present => False, Valid => False, others => <>);
-   exception
-      when others =>
-         return (Present => False, Valid => False, others => <>);
-   end Parse_AES_Extra;
-
-   procedure Decrypt_AES_Payload
-     (Data        : Stream_Element_Array;
-      First       : Stream_Element_Offset;
-      Last        : Stream_Element_Offset;
-      Strength    : Natural;
-      Password    : String;
-      Plaintext   : out Stream_Element_Array;
-      Valid       : out Boolean)
-   is
-      Key_Length       : constant Natural := AES_Key_Length (Strength);
-      Salt_Length      : constant Natural := AES_Salt_Length (Strength);
-      Salt_First       : constant Stream_Element_Offset := First;
-      Salt_Last        : constant Stream_Element_Offset := First + Stream_Element_Offset (Salt_Length) - 1;
-      Verifier_First   : constant Stream_Element_Offset := Salt_Last + 1;
-      Cipher_First     : constant Stream_Element_Offset := Verifier_First + 2;
-      Auth_First       : constant Stream_Element_Offset := Last - 9;
-      Cipher_Last      : constant Stream_Element_Offset := Auth_First - 1;
-      Derived          : Stream_Element_Array (1 .. Stream_Element_Offset (2 * Key_Length + 2));
-      Status_Value     : CryptoLib.Errors.Status;
-   begin
-      Plaintext := [others => 0];
-      Valid := False;
-      if Password'Length = 0
-        or else Key_Length = 0
-        or else Last < First
-        or else Last - First + 1 < Stream_Element_Offset (Salt_Length + 2 + 10)
-        or else Plaintext'Length /= Cipher_Last - Cipher_First + 1
-      then
-         return;
-      end if;
-
-      Derived := CryptoLib.Macs.PBKDF2_HMAC_SHA1
-        (Password_Bytes (Password), Data (Salt_First .. Salt_Last), 1000,
-         2 * Key_Length + 2);
-      if Derived (Derived'Last - 1) /= Data (Verifier_First)
-        or else Derived (Derived'Last) /= Data (Verifier_First + 1)
-      then
-         return;
-      end if;
-
-      declare
-         Auth_Key : constant Stream_Element_Array :=
-           Derived (Derived'First + Stream_Element_Offset (Key_Length) ..
-                    Derived'First + Stream_Element_Offset (2 * Key_Length) - 1);
-         Auth : constant CryptoLib.Macs.HMAC_SHA1_Digest :=
-           CryptoLib.Macs.HMAC_SHA1 (Auth_Key, Data (Cipher_First .. Cipher_Last));
-         Auth_Data : Stream_Element_Array (1 .. 20);
-      begin
-         for I in Auth'Range loop
-            Auth_Data (Stream_Element_Offset (I)) := Auth (I);
-         end loop;
-         if not First_Bytes_Match (Auth_Data, Data (Auth_First .. Last), 10) then
-            return;
-         end if;
-      end;
-
-      declare
-         AES_Key : constant Stream_Element_Array :=
-           Derived (Derived'First .. Derived'First + Stream_Element_Offset (Key_Length) - 1);
-      begin
-         Status_Value := CryptoLib.Ciphers.Apply_ZIP_AES_CTR
-           (AES_Algorithm_Name (Strength), AES_Key,
-            Data (Cipher_First .. Cipher_Last), Plaintext);
-         Valid := Status_Value = CryptoLib.Errors.Ok;
-      end;
-   exception
-      when others =>
-         Plaintext := [others => 0];
-         Valid := False;
-   end Decrypt_AES_Payload;
-
    function Verify_Archive
      (Archive_Path : String;
       Report       : out Verification_Report;
@@ -1094,10 +657,9 @@ package body Backup.Verify is
       Diagnostic := Null_Unbounded_String;
 
       declare
-         Data : constant Stream_Element_Array :=
-           Backup.Zip_Images.Read_Logical_Zip
-             (Archive_Path, Disk_Starts, Diagnostic, Read_Ok);
+         Data : Image;
       begin
+         Data.Open (Archive_Path, Disk_Starts, Diagnostic, Read_Ok);
          if not Read_Ok then
             if Length (Diagnostic) = 0 then
                Diagnostic := To_Unbounded_String ("archive could not be opened: " & Archive_Path);
@@ -1105,7 +667,7 @@ package body Backup.Verify is
             Report.Status := Verify_Open_Failed;
             return Verify_Open_Failed;
          end if;
-         if Data'Length < 22 then
+         if Data.Last < 22 then
             Diagnostic := To_Unbounded_String ("archive is too small for ZIP EOCD");
             Report.Status := Verify_Malformed_Zip;
             return Verify_Malformed_Zip;
@@ -1132,7 +694,7 @@ package body Backup.Verify is
                   return Disk_Starts.Element (Natural (Disk));
                end Disk_Start_Offset;
          begin
-               if Eocd = 0 or else Eocd + 21 > Data'Last then
+               if Eocd = 0 or else Eocd + 21 > Data.Last then
                   Diagnostic := To_Unbounded_String ("missing or truncated ZIP EOCD");
                   Report.Status := Verify_Malformed_Zip;
                   return Verify_Malformed_Zip;
@@ -1141,7 +703,7 @@ package body Backup.Verify is
                declare
                   Comment_Length : constant Unsigned_16 := U16_At (Data, Eocd + 20);
                begin
-                  if Unsigned_64 (Eocd + 22) + Unsigned_64 (Comment_Length) - 1 /= Unsigned_64 (Data'Last) then
+                  if Unsigned_64 (Eocd + 22) + Unsigned_64 (Comment_Length) - 1 /= Unsigned_64 (Data.Last) then
                      Diagnostic := To_Unbounded_String ("ZIP EOCD comment length does not match archive size");
                      Report.Status := Verify_Malformed_Zip;
                      return Verify_Malformed_Zip;
@@ -1184,6 +746,8 @@ package body Backup.Verify is
                if Entry_Count_16 = 16#FFFF#
                  or else Central_Size_32 = 16#FFFF_FFFF#
                  or else Central_Offset_32 = 16#FFFF_FFFF#
+                 --  Writers may add the ZIP64 records when only a member needs them.
+                 or else (Eocd > 20 and then U32_At (Data, Eocd - 20) = 16#0706_4B50#)
                then
                   if Eocd < 21 then
                      Diagnostic := To_Unbounded_String ("missing ZIP64 locator before EOCD");
@@ -1713,191 +1277,83 @@ package body Backup.Verify is
                         end;
 
                         declare
+                           Name      : constant String := To_String (Central_Item.Name);
+                           External  : constant Boolean :=
+                             Zlib.Is_ZIP_External_Method (Central_Item.Actual_Method);
                            Encrypted : constant Boolean :=
                              (Central_Item.General_Flags and 1) /= 0;
+                           Keep_Text : constant Boolean :=
+                             Name = Backup.Manifest.Manifest_Path
+                             or else (Central_Item.External_Attrs and 16#F000_0000#) = 16#A000_0000#;
+                           Result    : Decode_Status;
 
-                           procedure Validate_Stored
-                             (Plain_Data  : Stream_Element_Array;
-                              Plain_First : Stream_Element_Offset;
-                              Plain_Last  : Stream_Element_Offset)
-                           is
+                           --  Only the manifest and link targets are needed later.
+                           procedure Consume (Bytes : Stream_Element_Array) is
+                              Text : String (1 .. Bytes'Length);
                            begin
-                              Computed_Size :=
-                                (if Plain_Last < Plain_First then 0
-                                 else Unsigned_64 (Plain_Last - Plain_First + 1));
-                              if Computed_Size /= Central_Item.Uncompressed_Size then
-                                 Diagnostic :=
-                                   To_Unbounded_String ("stored sizes differ for " & To_String (Central_Item.Name));
-                                 Report.Status := Verify_Metadata_Mismatch;
-                                 return;
+                              if Keep_Text then
+                                 for I in Text'Range loop
+                                    Text (I) := Character'Val
+                                      (Bytes (Bytes'First + Stream_Element_Offset (I - 1)));
+                                 end loop;
+                                 Append (Entry_Content, Text);
                               end if;
-                              if Computed_Size = 0 then
-                                 Computed_Crc := 0;
-                                 Entry_Content := Null_Unbounded_String;
-                              else
-                                 declare
-                                    Crc_State : CryptoLib.Checksums.CRC32_State;
-                                 begin
-                                    CryptoLib.Checksums.CRC32_Reset (Crc_State);
-                                    CryptoLib.Checksums.CRC32_Update
-                                      (Crc_State, Plain_Data (Plain_First .. Plain_Last));
-                                    Computed_Crc := CryptoLib.Checksums.CRC32_Value (Crc_State);
-                                 end;
-                                 if To_String (Central_Item.Name) = Backup.Manifest.Manifest_Path
-                                   or else (Central_Item.External_Attrs and 16#F000_0000#) = 16#A000_0000#
-                                   or else Computed_Size <= 1_000_000
-                                 then
-                                    if not Can_Stringify (Computed_Size) then
-                                       Diagnostic := To_Unbounded_String
-                                         ("entry content is too large to validate as text: "
-                                          & To_String (Central_Item.Name));
-                                       Report.Status := Verify_Manifest_Mismatch;
-                                       return;
-                                    end if;
-                                    Entry_Content := To_Unbounded_String
-                                      (Bytes_To_String (Plain_Data, Plain_First, Plain_Last));
-                                 end if;
-                              end if;
-                           end Validate_Stored;
+                           end Consume;
+
+                           function Fail
+                             (Message : String; Status : Verify_Status) return Verify_Status is
+                           begin
+                              Diagnostic := To_Unbounded_String (Message & " for " & Name);
+                              Report.Status := Status;
+                              return Status;
+                           end Fail;
                         begin
-                           if Zlib.Is_ZIP_External_Method
-                             (Central_Item.Actual_Method)
-                           then
-                              declare
-                                 Codec_Status : Zlib.Status_Code := Zlib.Ok;
-                                 Plain_Zlib : constant Zlib.Byte_Array :=
-                                   Zlib.Extract_ZIP_External_Entry
-                                     (Bytes_To_Zlib (Data, Data'First, Data'Last),
-                                      To_String (Central_Item.Name),
-                                      Zip_Password, Codec_Status);
-                                 Plain : constant Stream_Element_Array :=
-                                   Zlib_To_Bytes (Plain_Zlib);
-                              begin
-                                 if Codec_Status /= Zlib.Ok then
-                                    Diagnostic := To_Unbounded_String
-                                      ("external ZIP codec validation failed for " &
-                                       To_String (Central_Item.Name));
-                                    Report.Status := Verify_Deflate_Invalid;
-                                    return Verify_Deflate_Invalid;
-                                 end if;
-                                 Validate_Stored (Plain, Plain'First, Plain'Last);
-                                 if Report.Status /= Verify_Malformed_Zip
-                                   and then Report.Status /= Verify_Ok
-                                 then
-                                    return Report.Status;
-                                 end if;
-                              end;
-                           elsif Central_Item.Is_AES then
-                              declare
-                                 Salt_Length : constant Natural :=
-                                   AES_Salt_Length (Central_Item.AES_Strength);
-                                 Cipher_Length : constant Unsigned_64 :=
-                                   Central_Item.Compressed_Size
-                                   - Unsigned_64 (Salt_Length + 2 + 10);
-                                 Plain : Stream_Element_Array
-                                   (1 .. Stream_Element_Offset (Cipher_Length));
-                                 Valid_AES : Boolean := False;
-                              begin
-                                 if Central_Item.Compressed_Size <
-                                   Unsigned_64 (Salt_Length + 2 + 10)
-                                 then
-                                    Diagnostic := To_Unbounded_String ("AES ZIP payload is too short for "
-                                       & To_String (Central_Item.Name));
-                                    Report.Status := Verify_Metadata_Mismatch;
-                                    return Verify_Metadata_Mismatch;
-                                 end if;
-                                 Decrypt_AES_Payload
-                                   (Data, Payload_First, Payload_Last,
-                                    Central_Item.AES_Strength, Zip_Password,
-                                    Plain, Valid_AES);
-                                 if not Valid_AES then
-                                    Diagnostic := To_Unbounded_String ("AES ZIP entry authentication failed for "
-                                       & To_String (Central_Item.Name));
-                                    Report.Status := Verify_Crc_Mismatch;
-                                    return Verify_Crc_Mismatch;
-                                 end if;
-                                 if Central_Item.Actual_Method = 0 then
-                                    Validate_Stored (Plain, Plain'First, Plain'Last);
-                                    if Report.Status /= Verify_Malformed_Zip
-                                      and then Report.Status /= Verify_Ok
-                                    then
-                                       return Report.Status;
-                                    end if;
-                                 else
-                                    if not Validate_Deflate_Payload
-                                      (Plain, Plain'First, Plain'Last,
-                                       Central_Item.Uncompressed_Size,
-                                       Computed_Crc, Computed_Size, Entry_Content)
-                                    then
-                                       Diagnostic := To_Unbounded_String ("deflate validation failed for "
-                                          & To_String (Central_Item.Name));
-                                       Report.Status := Verify_Deflate_Invalid;
-                                       return Verify_Deflate_Invalid;
-                                    end if;
-                                 end if;
-                              end;
-                           elsif Encrypted then
-                              if Central_Item.Compressed_Size < 12 then
-                                 Diagnostic := To_Unbounded_String ("encrypted ZIP payload is too short for "
-                                    & To_String (Central_Item.Name));
-                                 Report.Status := Verify_Metadata_Mismatch;
-                                 return Verify_Metadata_Mismatch;
-                              end if;
-                              if not Zipcrypto_Password_Matches
-                                (Data, Payload_First, Payload_Last, Zip_Password,
-                                 Zipcrypto_Check_Byte
-                                   (Central_Item.Crc32, Central_Item.Dos_Time,
-                                    Central_Item.General_Flags))
-                              then
-                                 Diagnostic := To_Unbounded_String ("encrypted ZIP entry password check failed for "
-                                    & To_String (Central_Item.Name));
-                                 Report.Status := Verify_Crc_Mismatch;
-                                 return Verify_Crc_Mismatch;
-                              end if;
-                              declare
-                                 Plain : constant Stream_Element_Array :=
-                                   Zipcrypto_Decrypt_Data
-                                     (Data, Payload_First, Payload_Last, Zip_Password);
-                              begin
-                                 if Central_Item.Actual_Method = 0 then
-                                    Validate_Stored (Plain, Plain'First, Plain'Last);
-                                    if Report.Status /= Verify_Malformed_Zip
-                                      and then Report.Status /= Verify_Ok
-                                    then
-                                       return Report.Status;
-                                    end if;
-                                 else
-                                    if not Validate_Deflate_Payload
-                                      (Plain, Plain'First, Plain'Last,
-                                       Central_Item.Uncompressed_Size,
-                                       Computed_Crc, Computed_Size, Entry_Content)
-                                    then
-                                       Diagnostic := To_Unbounded_String ("deflate validation failed for "
-                                          & To_String (Central_Item.Name));
-                                       Report.Status := Verify_Deflate_Invalid;
-                                       return Verify_Deflate_Invalid;
-                                    end if;
-                                 end if;
-                              end;
-                           elsif Central_Item.Actual_Method = 0 then
-                              Validate_Stored (Data, Payload_First, Payload_Last);
-                              if Report.Status /= Verify_Malformed_Zip
-                                and then Report.Status /= Verify_Ok
-                              then
-                                 return Report.Status;
-                              end if;
-                           else
-                              if not Validate_Deflate_Payload
-                                (Data, Payload_First, Payload_Last,
-                                 Central_Item.Uncompressed_Size,
-                                 Computed_Crc, Computed_Size, Entry_Content)
-                              then
-                                 Diagnostic := To_Unbounded_String ("deflate validation failed for "
-                                    & To_String (Central_Item.Name));
-                                 Report.Status := Verify_Deflate_Invalid;
-                                 return Verify_Deflate_Invalid;
-                              end if;
+                           if Keep_Text and then not Can_Stringify (Central_Item.Uncompressed_Size) then
+                              Diagnostic := To_Unbounded_String
+                                ("entry content is too large to validate as text: " & Name);
+                              Report.Status := Verify_Manifest_Mismatch;
+                              return Verify_Manifest_Mismatch;
                            end if;
+                           Decode
+                             (Data,
+                              (First             => Payload_First,
+                               Compressed_Size   => Central_Item.Compressed_Size,
+                               Uncompressed_Size => Central_Item.Uncompressed_Size,
+                               Method            => Central_Item.Actual_Method,
+                               AES_Strength      => Central_Item.AES_Strength,
+                               Flags             => Central_Item.General_Flags,
+                               Crc32             => Central_Item.Crc32,
+                               Dos_Time          => Central_Item.Dos_Time),
+                              Zip_Password, Consume'Access, Computed_Crc, Computed_Size, Result);
+
+                           if External
+                             and then (Result /= Decode_Ok
+                                       or else Computed_Size /= Central_Item.Uncompressed_Size)
+                           then
+                              return Fail ("external ZIP codec validation failed", Verify_Deflate_Invalid);
+                           end if;
+                           case Result is
+                              when Decode_Ok =>
+                                 if Computed_Size /= Central_Item.Uncompressed_Size then
+                                    return
+                                      (if Central_Item.Actual_Method = 0
+                                       then Fail ("stored sizes differ", Verify_Metadata_Mismatch)
+                                       else Fail ("deflate validation failed", Verify_Deflate_Invalid));
+                                 end if;
+                              when Decode_Too_Short =>
+                                 return Fail
+                                   ((if Central_Item.Is_AES then "AES ZIP payload is too short"
+                                     else "encrypted ZIP payload is too short"),
+                                    Verify_Metadata_Mismatch);
+                              when Decode_Wrong_Password =>
+                                 return Fail
+                                   ((if Central_Item.Is_AES then "AES ZIP entry authentication failed"
+                                     elsif Encrypted then "encrypted ZIP entry password check failed"
+                                     else "ZIP entry could not be read"),
+                                    Verify_Crc_Mismatch);
+                              when Decode_Corrupt | Decode_Unsupported =>
+                                 return Fail ("deflate validation failed", Verify_Deflate_Invalid);
+                           end case;
                         end;
                         if Computed_Crc /= Central_Item.Crc32 then
                            Diagnostic := To_Unbounded_String ("CRC32 mismatch for " & To_String (Central_Item.Name));

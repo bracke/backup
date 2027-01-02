@@ -1384,6 +1384,87 @@ begin
          "ZIP writer diagnostic propagated");
    end;
 
+   --  Archives larger than the usual 8 MB stack must be readable.
+   declare
+      Large      : constant String := Root & "/large";
+      Secret     : constant String := Root & "/large-password.txt";
+      Diagnostic : Unbounded_String;
+
+      function Same (Left, Right : String) return Boolean is
+         A, B         : Ada.Streams.Stream_IO.File_Type;
+         Data_A       : Stream_Element_Array (1 .. 65_536);
+         Data_B       : Stream_Element_Array (1 .. 65_536);
+         Last_A       : Stream_Element_Offset;
+         Last_B       : Stream_Element_Offset;
+         Result       : Boolean := True;
+      begin
+         if not Ada.Directories.Exists (Right) then
+            return False;
+         end if;
+         Ada.Streams.Stream_IO.Open (A, Ada.Streams.Stream_IO.In_File, Left);
+         Ada.Streams.Stream_IO.Open (B, Ada.Streams.Stream_IO.In_File, Right);
+         loop
+            Ada.Streams.Stream_IO.Read (A, Data_A, Last_A);
+            Ada.Streams.Stream_IO.Read (B, Data_B, Last_B);
+            Result := Last_A = Last_B and then Data_A (1 .. Last_A) = Data_B (1 .. Last_B);
+            exit when not Result or else Last_A < Data_A'Last;
+         end loop;
+         Ada.Streams.Stream_IO.Close (A);
+         Ada.Streams.Stream_IO.Close (B);
+         return Result;
+      end Same;
+
+      procedure Round_Trip (Name, Option : String) is
+         Archive : constant String := Root & "/large-" & Name & ".zip";
+         Output  : constant String := Root & "/large-" & Name;
+         Encrypt : constant Boolean := Option = "--encrypt";
+      begin
+         Check
+           (Backup.Workflow.Execute
+              (Parsed
+                 (if Encrypt then Args (Option, "--password-file", Secret, Archive, Large)
+                  else Args (Option, Archive, Large)), Diagnostic)
+            = Backup.Workflow.Execution_Ok,
+            "large archive is created: " & Name & ": " & To_String (Diagnostic));
+         Check
+           (Backup.Workflow.Execute
+              (Parsed
+                 (if Encrypt
+                  then Args ("--extract", Archive, "--password-file", Secret, "--output-dir", Output)
+                  else Args ("--extract", Archive, "--output-dir", Output)), Diagnostic)
+            = Backup.Workflow.Execution_Ok,
+            "large archive is extracted: " & Name & ": " & To_String (Diagnostic));
+         Check
+           (Same (Large & "/random.bin", Output & "/large/random.bin"),
+            "large archive restores the same content: " & Name);
+      end Round_Trip;
+   begin
+      Ensure_Directory (Large);
+      Write_Text (Secret, "correct horse");
+      declare
+         File  : Ada.Streams.Stream_IO.File_Type;
+         Value : Unsigned_32 := 12_345;
+         Block : Stream_Element_Array (1 .. 65_536);
+      begin
+         Ada.Streams.Stream_IO.Create
+           (File, Ada.Streams.Stream_IO.Out_File, Large & "/random.bin");
+         for Number in 1 .. 144 loop
+            for B of Block loop
+               Value := Value * 1_664_525 + 1_013_904_223;
+               B := Stream_Element (Shift_Right (Value, 24));
+            end loop;
+            Ada.Streams.Stream_IO.Write (File, Block);
+         end loop;
+         Ada.Streams.Stream_IO.Close (File);
+      end;
+      Round_Trip ("store", "--compression=store");
+      Round_Trip ("deflate", "--compression=deflate");
+      Round_Trip ("bzip2", "--compression=bzip2");
+      Round_Trip ("lzma", "--compression=lzma");
+      Round_Trip ("zstd", "--compression=zstd");
+      Round_Trip ("encrypted", "--encrypt");
+   end;
+
    Project_Tools.Files.Delete_Tree (Root);
 
    if Failures = 0 then

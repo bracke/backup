@@ -8,10 +8,14 @@ with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 
+with CryptoLib.Ciphers;
+with CryptoLib.Errors;
+
 with Project_Tools.Files;
 
 with Backup.CLI;
 with Backup.Encryption;
+with Backup.GCM;
 
 procedure Backup_Encryption_Tests is
    use Ada.Streams;
@@ -759,6 +763,57 @@ procedure Backup_Encryption_Tests is
              "magic-prefix not-encrypted case preserves target");
    end Test_Magic_Prefix_Without_Envelope_Is_Not_Encrypted;
 
+   --  The chunked cipher must produce exactly what CryptoLib seals at once.
+   procedure Test_Chunked_GCM_Matches_CryptoLib is
+      use type CryptoLib.Errors.Status;
+      Key   : Backup.GCM.Key_Bytes;
+      Nonce : Backup.GCM.Nonce_Bytes;
+      None  : constant Stream_Element_Array (1 .. 0) := [others => 0];
+   begin
+      for I in Key'Range loop
+         Key (I) := Stream_Element (I * 37 mod 256);
+      end loop;
+      for I in Nonce'Range loop
+         Nonce (I) := Stream_Element (200 + I);
+      end loop;
+      for Length of Stream_Element_Array'[0, 1, 15, 16, 17, 31, 32, 33, 64, 100, 255] loop
+         for Scale in Stream_Element_Offset range 1 .. 3 loop
+            declare
+               Plain  : Stream_Element_Array
+                 (1 .. Stream_Element_Offset (Length) * (if Scale = 3 then 301 else Scale));
+               Wire   : Stream_Element_Array (1 .. Plain'Length + 16);
+               Data   : Stream_Element_Array (Plain'Range);
+               Sealer : Backup.GCM.Context;
+               Ok     : Boolean;
+               First  : Stream_Element_Offset := 1;
+               Last   : Stream_Element_Offset;
+            begin
+               for I in Plain'Range loop
+                  Plain (I) := Stream_Element ((I * 131 + I / 7) mod 256);
+               end loop;
+               Data := Plain;
+               Check
+                 (CryptoLib.Ciphers.Seal_AEAD
+                    ("aes256-gcm@openssh.com", Key, Nonce, None, Plain, Wire)
+                  = CryptoLib.Errors.Ok, "reference GCM seals");
+               Backup.GCM.Initialize (Sealer, Key, Nonce, Ok);
+               Check (Ok, "chunked GCM starts");
+               while First <= Data'Last loop
+                  Last := Stream_Element_Offset'Min (Data'Last, First + 47);
+                  Backup.GCM.Apply (Sealer, Data (First .. Last), Ok);
+                  Check (Ok, "chunked GCM encrypts");
+                  Backup.GCM.Authenticate (Sealer, Data (First .. Last));
+                  First := Last + 1;
+               end loop;
+               Check
+                 (Data = Wire (1 .. Plain'Length)
+                  and then Backup.GCM.Tag (Sealer) = Wire (Plain'Length + 1 .. Wire'Last),
+                  "chunked GCM matches CryptoLib at length" & Plain'Length'Image);
+            end;
+         end loop;
+      end loop;
+   end Test_Chunked_GCM_Matches_CryptoLib;
+
    procedure Test_Empty_Payload_Round_Trip is
       Root       : constant String := Root_Path;
       Plain      : constant String := Ada.Directories.Compose (Root, "empty.zip");
@@ -1396,6 +1451,7 @@ begin
    Test_Not_Encrypted_Does_Not_Delete_Target;
    Test_Magic_Prefix_Without_Envelope_Is_Not_Encrypted;
    Test_Empty_Payload_Round_Trip;
+   Test_Chunked_GCM_Matches_CryptoLib;
 
    if Failures = 0 then
       Ada.Text_IO.Put_Line ("backup encryption tests passed");

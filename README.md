@@ -48,6 +48,13 @@ BCrypt-PBKDF-derived keys, production-random salt/nonce metadata, and
 authentication-before-use handling for verify, restore, catalog indexing, and
 incremental planning.
 
+Archives are written, verified and restored in small pieces, so their size is
+limited by disk space rather than memory. An `--encrypt` archive holds at most
+64 GiB before encryption.
+
+Verify and restore of an encrypted archive need room beside it for a decrypted
+temporary copy.
+
 ## Tests
 
 ```sh

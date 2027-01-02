@@ -2106,6 +2106,8 @@ package body Backup.Jobs is
       Folder : constant String := Directory_Of (Output);
 
       function Is_Leftover (Name : String) return Boolean is
+         Member : constant String := ".member";
+
          function Matches (Suffix : String) return Boolean is
             Start : constant Natural := Ada.Strings.Fixed.Index (Name, Suffix);
          begin
@@ -2119,7 +2121,10 @@ package body Backup.Jobs is
                 (for all Ch of Name (Start + Suffix'Length .. Name'Last) => Ch in '0' .. '9');
          end Matches;
       begin
-         return Matches (".phase19-writing.zip.")
+         return (Name'Length > Member'Length
+                 and then Name (Name'Last - Member'Length + 1 .. Name'Last) = Member
+                 and then Is_Leftover (Name (Name'First .. Name'Last - Member'Length)))
+           or else Matches (".phase19-writing.zip.")
            or else Matches (".phase19-plain.zip.")
            or else Matches (".phase19-encrypted.tmp.")
            or else Matches (".phase19-decrypted.zip.")

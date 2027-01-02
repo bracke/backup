@@ -952,6 +952,29 @@ begin
    Check (Status = Backup.Zip.Write_Ok, "deflated archive created");
    Verify_OK (Def_Zip, "deflated archive");
 
+   --  A large file that compresses well: only the member needs ZIP64, and the
+   --  end record still holds real values beside the ZIP64 records.
+   declare
+      Path  : constant String := Root & "/zip64-records-unneeded.zip";
+      Data  : constant Stream_Element_Array := Read_All (Def_Zip);
+      Eocd  : constant Stream_Element_Offset := Find_Signature (Data, 16#0605_4B50#);
+      Added : Stream_Element_Array (1 .. 76) := [others => 0];
+   begin
+      Put_U32_At (Added, 1, 16#0606_4B50#);
+      Put_U64_At (Added, 5, 44);
+      Put_U16_At (Added, 13, 45);
+      Put_U16_At (Added, 15, 45);
+      Put_U64_At (Added, 25, Unsigned_64 (U16_At (Data, Eocd + 8)));
+      Put_U64_At (Added, 33, Unsigned_64 (U16_At (Data, Eocd + 10)));
+      Put_U64_At (Added, 41, Unsigned_64 (U32_At (Data, Eocd + 12)));
+      Put_U64_At (Added, 49, Unsigned_64 (U32_At (Data, Eocd + 16)));
+      Put_U32_At (Added, 57, 16#0706_4B50#);
+      Put_U64_At (Added, 65, Unsigned_64 (Eocd - Data'First));
+      Put_U32_At (Added, 73, 1);
+      Write_All (Path, Data (Data'First .. Eocd - 1) & Added & Data (Eocd .. Data'Last));
+      Verify_OK (Path, "ZIP64 end records beside an ordinary end record");
+   end;
+
    Entries.Clear;
    Entries.Append (Make_Entry (Input_Dir & "/b.txt", "bzip2-native.txt", Backup.Zip.BZip2));
    Status := Backup.Zip.Create_Archive (Native_BZip2_Zip, Entries);

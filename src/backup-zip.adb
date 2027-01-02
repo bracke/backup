@@ -528,31 +528,6 @@ package body Backup.Zip is
          return Write_Compression_Failed;
    end Copy_Prepared_Deflated;
 
-   function Write_Zlib_Bytes
-     (Data   : Zlib.Byte_Array;
-      Output : in out File_Type) return Write_Result
-   is
-   begin
-      if Data'Length = 0 then
-         return Write_Ok;
-      end if;
-
-      declare
-         Buffer : Stream_Element_Array
-           (1 .. Stream_Element_Offset (Data'Length));
-      begin
-         for I in Data'Range loop
-            Buffer (Stream_Element_Offset (I - Data'First + 1)) :=
-              Stream_Element (Data (I));
-         end loop;
-         Write (Output, Buffer);
-      end;
-      return Write_Ok;
-   exception
-      when others =>
-         return Write_Output_Error;
-   end Write_Zlib_Bytes;
-
    function Name_Is_Valid (Name : String) return Boolean is
       Status : constant Backup.Paths.Validation_Status :=
         Backup.Paths.Validate_Archive_Fragment (Name);
@@ -775,21 +750,36 @@ package body Backup.Zip is
       Requested_Method : constant Unsigned_16 := Method_Number (Method_Kind);
       Method_Name : constant String :=
         Zlib.ZIP_External_Method_Name (Requested_Method);
-      Payload : constant Zlib.Byte_Array :=
-        Zlib.Compress_ZIP_External_File
-          (Input_Path        => Backup.Paths.To_String (Path),
-           Method_Name       => Method_Name,
-           Method            => Method,
-           Crc32             => Crc,
-           Uncompressed_Size => Uncompressed_Size,
-           Status            => Status);
+      --  The size comes before the content for LZMA, so the content is
+      --  compressed into a file of its own first.
+      Payload_Path : constant String := Ada.Streams.Stream_IO.Name (Output) & ".member";
+
+      procedure Delete_Payload is
+      begin
+         if Ada.Directories.Exists (Payload_Path) then
+            Ada.Directories.Delete_File (Payload_Path);
+         end if;
+      exception
+         when Ada.Directories.Name_Error | Ada.Directories.Use_Error =>
+            null;
+      end Delete_Payload;
    begin
+      Zlib.Compress_ZIP_External_File_To_File
+        (Input_Path        => Backup.Paths.To_String (Path),
+         Output_Path       => Payload_Path,
+         Method_Name       => Method_Name,
+         Method            => Method,
+         Crc32             => Crc,
+         Uncompressed_Size => Uncompressed_Size,
+         Compressed_Size   => Compressed_Size,
+         Status            => Status);
       if not Zlib.Is_ZIP_External_Method (Requested_Method)
         or else Status /= Zlib.Ok
         or else Method_Name = ""
         or else Method /= Requested_Method
       then
          Compressed_Size := 0;
+         Delete_Payload;
          return
            (if Status = Zlib.Input_File_Error then
                Write_Unreadable_Source
@@ -797,14 +787,21 @@ package body Backup.Zip is
                Write_Compression_Failed);
       end if;
 
-      Compressed_Size := Unsigned_64 (Payload'Length);
       if Method_Kind = LZMA then
          --  Without an end marker, streaming readers need both sizes
          --  before the first byte of the compressed member.
          Write_Local_Header (Output, Name, Crc, Method_Kind, Compressed_Size, Uncompressed_Size,
                              Dos_Time, Dos_Date, Use_Data_Descriptor => False);
       end if;
-      return Write_Zlib_Bytes (Payload, Output);
+      return Result : constant Write_Result :=
+        Copy_Prepared_Deflated (Payload_Path, Output, Compressed_Size)
+      do
+         Delete_Payload;
+      end return;
+   exception
+      when others =>
+         Delete_Payload;
+         raise;
    end Copy_Source_External;
 
    procedure Write_Data_Descriptor

@@ -5,9 +5,10 @@ with Ada.Streams.Stream_IO;
 with Ada.Strings.Fixed;
 with Ada.Text_IO;
 with Interfaces;
+with Backup.GCM;
 with Backup.Platform;
 with CryptoLib.BCrypt_PBKDF;
-with CryptoLib.Ciphers;
+with CryptoLib.Constant_Time;
 with CryptoLib.Errors;
 with CryptoLib.Random;
 
@@ -18,7 +19,7 @@ package body Backup.Encryption is
    use Interfaces;
    use type CryptoLib.Errors.Status;
 
-   --  ENC-20 seals the payload with plain AES-GCM (CryptoLib.Ciphers.Seal_AEAD).
+   --  ENC-20 seals the payload with plain AES-GCM (Backup.GCM).
    --  ENC-19 used Seal_GCM, which is the aes-gcm@openssh.com packet format: it
    --  left the payload's first four octets in the clear as an SSH length field
    --  and could not seal payloads shorter than four octets. The magic is bumped
@@ -26,11 +27,9 @@ package body Backup.Encryption is
    Magic : constant String := "BACKUP-ENC-20";
    Envelope_KDF : constant String := "bcrypt-pbkdf";
    Envelope_KDF_Rounds : constant Unsigned_32 := 512;
-   AES_GCM_Algorithm : constant String := "aes256-gcm@openssh.com";
 
    --  The envelope authenticates only its payload; the salt and nonce are bound
    --  to the ciphertext through the KDF and the GCM nonce respectively.
-   No_Associated_Data : constant Stream_Element_Array (1 .. 0) := [others => 0];
    Salt_Length : constant Stream_Element_Offset := 16;
    Nonce_Length : constant Stream_Element_Offset := 12;
 
@@ -204,29 +203,6 @@ package body Backup.Encryption is
          Size_Out := 0;
          return False;
    end File_Length;
-
-   function Write_File
-     (Path       : String;
-      Data       : Stream_Element_Array;
-      Diagnostic : out Unbounded_String)
-      return Boolean
-   is
-      File : File_Type;
-   begin
-      Create (File, Out_File, Path, Form => "shared=no");
-      if Data'Length > 0 then
-         Write (File, Data);
-      end if;
-      Close (File);
-      return True;
-   exception
-      when others =>
-         if Is_Open (File) then
-            Close (File);
-         end if;
-         Diagnostic := To_Unbounded_String ("could not write file: " & Path);
-         return False;
-   end Write_File;
 
    procedure Delete_If_Exists (Path : String) is
    begin
@@ -496,6 +472,41 @@ package body Backup.Encryption is
          return False;
    end Is_Delta_Envelope;
 
+   Chunk_Size     : constant := 65_536;
+   Maximum_Header : constant := 4_096;
+
+   procedure Close_If_Open (File : in out File_Type) is
+   begin
+      if Is_Open (File) then
+         Close (File);
+      end if;
+   end Close_If_Open;
+
+   function To_Bytes (Text : String) return Stream_Element_Array is
+      Result : Stream_Element_Array (1 .. Text'Length);
+   begin
+      for I in Text'Range loop
+         Result (Stream_Element_Offset (I - Text'First + 1)) := Byte_Of (Text (I));
+      end loop;
+      return Result;
+   end To_Bytes;
+
+   --  The first bytes of a file as text, up to Limit, or "" on failure.
+   function Read_Prefix (Path : String; Limit : Stream_Element_Offset) return String is
+      File : File_Type;
+      Data : Stream_Element_Array (1 .. Limit);
+      Last : Stream_Element_Offset;
+   begin
+      Open (File, In_File, Path, Form => "shared=no");
+      Read (File, Data, Last);
+      Close (File);
+      return To_Text (Data (1 .. Last));
+   exception
+      when others =>
+         Close_If_Open (File);
+         return "";
+   end Read_Prefix;
+
    function Encrypt_File
      (Plaintext_Path : String;
       Encrypted_Path : String;
@@ -520,91 +531,90 @@ package body Backup.Encryption is
          return Envelope_Open_Failed;
       end if;
 
+      if Unsigned_64 (Size_Value) > Backup.GCM.Maximum_Length then
+         Diagnostic := To_Unbounded_String
+           ("encrypted archives can hold at most 64 GiB: " & Plaintext_Path);
+         return Envelope_Write_Failed;
+      end if;
+
       declare
-         Plain : Stream_Element_Array (1 .. Size_Value);
+         Salt_Data  : Stream_Element_Array (1 .. Salt_Length);
+         Nonce_Data : Backup.GCM.Nonce_Bytes;
+         Key_Data   : Backup.GCM.Key_Bytes;
+         Sealer     : Backup.GCM.Context;
+         Ok         : Boolean;
+         Input      : File_Type;
+         Output     : File_Type;
+         Buffer     : Stream_Element_Array (1 .. Chunk_Size);
+         Last       : Stream_Element_Offset;
+         Done       : Stream_Element_Offset := 0;
+
+         --  The tag comes before the content but is known only after it. The
+         --  first header holds zeros in its place.
+         function Header (Tag : Backup.GCM.Tag_Bytes) return Stream_Element_Array is
+           (To_Bytes
+              (Magic & ASCII.LF
+               & (if Is_Delta then Delta_Line else "")
+               & "cipher:" & Cipher_Name (Cipher) & ASCII.LF
+               & "kdf:" & Envelope_KDF & ASCII.LF
+               & "rounds:" & Decimal (Unsigned_64 (Envelope_KDF_Rounds)) & ASCII.LF
+               & "salt:" & Hex_Bytes (Salt_Data) & ASCII.LF
+               & "nonce:" & Hex_Bytes (Nonce_Data) & ASCII.LF
+               & "plain-size:" & Decimal (Unsigned_64 (Size_Value)) & ASCII.LF
+               & "tag:" & Hex_Bytes (Tag) & ASCII.LF & ASCII.LF));
+
+         function Fail (Message : String; Status : Envelope_Status) return Envelope_Status is
+         begin
+            Diagnostic := To_Unbounded_String (Message);
+            Close_If_Open (Input);
+            Close_If_Open (Output);
+            return Status;
+         end Fail;
       begin
-         if not Read_File (Plaintext_Path, Plain, Diagnostic) then
-            return Envelope_Read_Failed;
+         if not Generate_Random (Salt_Data, "salt", Diagnostic)
+           or else not Generate_Random (Nonce_Data, "nonce", Diagnostic)
+           or else not Derive_AES256_Key
+             (To_String (Password), Salt_Data, Envelope_KDF_Rounds, Key_Data, Diagnostic)
+         then
+            return Envelope_Write_Failed;
+         end if;
+         Backup.GCM.Initialize (Sealer, Key_Data, Nonce_Data, Ok);
+         if not Ok then
+            return Fail ("could not seal encrypted archive payload", Envelope_Write_Failed);
          end if;
 
-         declare
-            Cipher_Text_Name : constant String := Cipher_Name (Cipher);
-            Salt_Data  : Stream_Element_Array (1 .. Salt_Length);
-            Nonce_Data : Stream_Element_Array (1 .. Nonce_Length);
-            Key_Data   : Stream_Element_Array
-              (1 ..
-                 Stream_Element_Offset
-                   (CryptoLib.Ciphers.AES_GCM_Key_Length
-                      (AES_GCM_Algorithm)));
-            Plain_Size_Text : constant String :=
-              Decimal (Unsigned_64 (Plain'Length));
          begin
-            if not Generate_Random (Salt_Data, "salt", Diagnostic)
-              or else not Generate_Random (Nonce_Data, "nonce", Diagnostic)
-              or else not Derive_AES256_Key
-                (To_String (Password),
-                 Salt_Data,
-                 Envelope_KDF_Rounds,
-                 Key_Data,
-                 Diagnostic)
-            then
-               return Envelope_Write_Failed;
-            end if;
-
-            declare
-               Wire : Stream_Element_Array
-                 (1 ..
-                    Stream_Element_Offset
-                      (Plain'Length
-                       + CryptoLib.Ciphers.AES_GCM_Tag_Length));
-               Crypto_Status : CryptoLib.Errors.Status;
-            begin
-               Crypto_Status := CryptoLib.Ciphers.Seal_AEAD
-                 (AES_GCM_Algorithm, Key_Data, Nonce_Data,
-                  No_Associated_Data, Plain, Wire);
-               if Crypto_Status /= CryptoLib.Errors.Ok then
-                  Diagnostic := To_Unbounded_String
-                    ("could not seal encrypted archive payload");
-                  return Envelope_Write_Failed;
-               end if;
-
-               declare
-                  Tag_First : constant Stream_Element_Offset :=
-                    Wire'Last
-                    - Stream_Element_Offset
-                        (CryptoLib.Ciphers.AES_GCM_Tag_Length)
-                    + 1;
-                  Tag       : constant String :=
-                    Hex_Bytes (Wire (Tag_First .. Wire'Last));
-                  Header    : constant String :=
-                    Magic & ASCII.LF &
-                    (if Is_Delta then Delta_Line else "") &
-                    "cipher:" & Cipher_Text_Name & ASCII.LF &
-                    "kdf:" & Envelope_KDF & ASCII.LF &
-                    "rounds:" & Decimal (Unsigned_64 (Envelope_KDF_Rounds)) &
-                    ASCII.LF &
-                    "salt:" & Hex_Bytes (Salt_Data) & ASCII.LF &
-                    "nonce:" & Hex_Bytes (Nonce_Data) & ASCII.LF &
-                    "plain-size:" & Plain_Size_Text & ASCII.LF &
-                    "tag:" & Tag & ASCII.LF & ASCII.LF;
-                  Output    : Stream_Element_Array
-                    (1 .. Stream_Element_Offset (Header'Length + Wire'Length));
-                  Pos       : Stream_Element_Offset := Output'First;
-               begin
-                  for Ch of Header loop
-                     Output (Pos) := Byte_Of (Ch);
-                     Pos := Pos + 1;
-                  end loop;
-                  for Item of Wire loop
-                     Output (Pos) := Item;
-                     Pos := Pos + 1;
-                  end loop;
-                  if not Write_File (Encrypted_Path, Output, Diagnostic) then
-                     return Envelope_Write_Failed;
-                  end if;
-               end;
-            end;
+            Open (Input, In_File, Plaintext_Path, Form => "shared=no");
+         exception
+            when others =>
+               return Fail ("could not read file: " & Plaintext_Path, Envelope_Read_Failed);
          end;
+         Create (Output, Out_File, Encrypted_Path, Form => "shared=no");
+         Write (Output, Header ([others => 0]));
+         while Done < Size_Value loop
+            Read (Input, Buffer, Last);
+            if Last < Stream_Element_Offset'Min (Chunk_Size, Size_Value - Done)
+              or else Last > Size_Value - Done
+            then
+               return Fail
+                 ("could not read complete file: " & Plaintext_Path, Envelope_Read_Failed);
+            end if;
+            Backup.GCM.Apply (Sealer, Buffer (1 .. Last), Ok);
+            if not Ok then
+               return Fail ("could not seal encrypted archive payload", Envelope_Write_Failed);
+            end if;
+            Backup.GCM.Authenticate (Sealer, Buffer (1 .. Last));
+            Write (Output, Buffer (1 .. Last));
+            Done := Done + Last;
+         end loop;
+         Write (Output, Backup.GCM.Tag (Sealer));
+         Set_Index (Output, 1);
+         Write (Output, Header (Backup.GCM.Tag (Sealer)));
+         Close (Input);
+         Close (Output);
+      exception
+         when others =>
+            return Fail ("could not write file: " & Encrypted_Path, Envelope_Write_Failed);
       end;
 
       return Envelope_Ok;
@@ -630,14 +640,9 @@ package body Backup.Encryption is
       end if;
 
       declare
-         Data : Stream_Element_Array (1 .. Size_Value);
+         Text : constant String := Read_Prefix (Encrypted_Path, Maximum_Header);
       begin
-         if not Read_File (Encrypted_Path, Data, Diagnostic) then
-            return Envelope_Read_Failed;
-         end if;
-
          declare
-            Text       : constant String := To_Text (Data);
             Header_End : constant Natural := Ada.Strings.Fixed.Index
               (Text, ASCII.LF & ASCII.LF);
          begin
@@ -689,7 +694,7 @@ package body Backup.Encryption is
                  or else Rounds_Field'Length = 0
                  or else Salt'Length = 0 or else Nonce'Length = 0
                  or else Plain_Size_Field'Length = 0 or else Tag'Length = 0
-                 or else Cipher_First > Data'Last + 1
+                 or else Cipher_First > Size_Value + 1
                then
                   Diagnostic := To_Unbounded_String
                     ("encrypted archive envelope metadata is incomplete");
@@ -699,7 +704,7 @@ package body Backup.Encryption is
                if not Is_Hex_String (Salt, Natural (Salt_Length) * 2)
                  or else not Is_Hex_String (Nonce, Natural (Nonce_Length) * 2)
                  or else not Is_Hex_String
-                   (Tag, CryptoLib.Ciphers.AES_GCM_Tag_Length * 2)
+                   (Tag, Natural (Backup.GCM.Tag_Bytes'Length) * 2)
                  or else not Parse_Decimal_64
                    (Plain_Size_Field, Expected_Plain_Size)
                  or else not Parse_Decimal_64 (Rounds_Field, Rounds_Value)
@@ -732,19 +737,58 @@ package body Backup.Encryption is
                end;
 
                declare
-                  Wire : constant Stream_Element_Array :=
-                    Data (Cipher_First .. Data'Last);
                   Salt_Data  : Stream_Element_Array (1 .. Salt_Length);
-                  Nonce_Data : Stream_Element_Array (1 .. Nonce_Length);
-                  Key_Data   : Stream_Element_Array
-                    (1 ..
-                       Stream_Element_Offset
-                         (CryptoLib.Ciphers.AES_GCM_Key_Length
-                            (AES_GCM_Algorithm)));
+                  Nonce_Data : Backup.GCM.Nonce_Bytes;
+                  Key_Data   : Backup.GCM.Key_Bytes;
+                  Stored_Tag : Backup.GCM.Tag_Bytes;
+                  Opener     : Backup.GCM.Context;
+                  Ok         : Boolean;
+                  Input      : File_Type;
+                  Output     : File_Type;
+
+                  function Fail
+                    (Message : String; Status : Envelope_Status) return Envelope_Status is
+                  begin
+                     Diagnostic := To_Unbounded_String (Message);
+                     Close_If_Open (Input);
+                     Close_If_Open (Output);
+                     Delete_If_Exists (Plaintext_Path);
+                     return Status;
+                  end Fail;
+
+                  --  Process the encrypted content once: check it, or else
+                  --  write it out decrypted. False when it cannot be read.
+                  function Process (Decrypt : Boolean) return Boolean is
+                     Buffer : Stream_Element_Array (1 .. Chunk_Size);
+                     Last   : Stream_Element_Offset;
+                     Left   : Stream_Element_Offset :=
+                       Stream_Element_Offset (Expected_Plain_Size);
+                     Count  : Stream_Element_Offset;
+                  begin
+                     Set_Index (Input, Positive_Count (Cipher_First));
+                     while Left > 0 loop
+                        Count := Stream_Element_Offset'Min (Chunk_Size, Left);
+                        Read (Input, Buffer (1 .. Count), Last);
+                        if Last /= Count then
+                           return False;
+                        end if;
+                        if Decrypt then
+                           Backup.GCM.Apply (Opener, Buffer (1 .. Count), Ok);
+                           if not Ok then
+                              return False;
+                           end if;
+                           Write (Output, Buffer (1 .. Count));
+                        else
+                           Backup.GCM.Authenticate (Opener, Buffer (1 .. Count));
+                        end if;
+                        Left := Left - Count;
+                     end loop;
+                     return True;
+                  end Process;
                begin
-                  if Unsigned_64 (Wire'Length)
-                    /= Expected_Plain_Size
-                       + Unsigned_64 (CryptoLib.Ciphers.AES_GCM_Tag_Length)
+                  if Expected_Plain_Size > Backup.GCM.Maximum_Length
+                    or else Unsigned_64 (Size_Value - Cipher_First + 1)
+                      /= Expected_Plain_Size + Stored_Tag'Length
                   then
                      Diagnostic := To_Unbounded_String
                        ("encrypted archive envelope payload size is malformed");
@@ -759,17 +803,16 @@ package body Backup.Encryption is
                      return Envelope_Malformed;
                   end if;
 
+                  Open (Input, In_File, Encrypted_Path, Form => "shared=no");
+                  Set_Index (Input, Positive_Count (Size_Value - Stored_Tag'Length + 1));
                   declare
-                     Tag_First : constant Stream_Element_Offset :=
-                       Wire'Last
-                       - Stream_Element_Offset
-                           (CryptoLib.Ciphers.AES_GCM_Tag_Length)
-                       + 1;
+                     Last : Stream_Element_Offset;
                   begin
-                     if Hex_Bytes (Wire (Tag_First .. Wire'Last)) /= Tag then
-                        Diagnostic := To_Unbounded_String
-                          ("encrypted archive authentication failed");
-                        return Envelope_Authentication_Failed;
+                     Read (Input, Stored_Tag, Last);
+                     if Last /= Stored_Tag'Last or else Hex_Bytes (Stored_Tag) /= Tag then
+                        return Fail
+                          ("encrypted archive authentication failed",
+                           Envelope_Authentication_Failed);
                      end if;
                   end;
 
@@ -780,31 +823,39 @@ package body Backup.Encryption is
                      Key_Data,
                      Diagnostic)
                   then
+                     Close (Input);
                      return Envelope_Authentication_Failed;
                   end if;
 
-                  declare
-                     Plain_Last : constant Stream_Element_Offset :=
-                       Wire'First
-                       + Stream_Element_Offset (Expected_Plain_Size)
-                       - 1;
-                     Plain : Stream_Element_Array (Wire'First .. Plain_Last);
-                     Crypto_Status : CryptoLib.Errors.Status;
-                  begin
-                     Crypto_Status := CryptoLib.Ciphers.Open_AEAD
-                       (AES_GCM_Algorithm, Key_Data, Nonce_Data,
-                        No_Associated_Data, Wire, Plain);
-                     if Crypto_Status /= CryptoLib.Errors.Ok then
-                        Diagnostic := To_Unbounded_String
-                          ("encrypted archive authentication failed");
-                        return Envelope_Authentication_Failed;
-                     end if;
+                  --  Nothing is written before the whole content is authentic.
+                  Backup.GCM.Initialize (Opener, Key_Data, Nonce_Data, Ok);
+                  if not Ok
+                    or else not Process (Decrypt => False)
+                    or else not CryptoLib.Constant_Time.Equal
+                      (Backup.GCM.Tag (Opener), Stored_Tag)
+                  then
+                     return Fail
+                       ("encrypted archive authentication failed",
+                        Envelope_Authentication_Failed);
+                  end if;
 
-                     if not Write_File (Plaintext_Path, Plain, Diagnostic) then
-                        Delete_If_Exists (Plaintext_Path);
-                        return Envelope_Write_Failed;
+                  begin
+                     Create (Output, Out_File, Plaintext_Path, Form => "shared=no");
+                     if not Process (Decrypt => True) then
+                        return Fail
+                          ("could not read file: " & Encrypted_Path, Envelope_Read_Failed);
                      end if;
+                     Close (Output);
+                  exception
+                     when others =>
+                        return Fail
+                          ("could not write file: " & Plaintext_Path, Envelope_Write_Failed);
                   end;
+                  Close (Input);
+               exception
+                  when others =>
+                     return Fail
+                       ("could not read file: " & Encrypted_Path, Envelope_Read_Failed);
                end;
             end;
          end;

@@ -1211,6 +1211,137 @@ procedure Backup_Incremental_Tests is
       end;
    end Test_Delta_Chain;
 
+   procedure Test_Blocks is
+      Dir    : constant String := Root & "/blocks";
+      Source : constant String := Dir & "/src";
+      Secret : constant String := Dir & "/password.txt";
+      Full   : constant String := Dir & "/full.zip";
+      First  : constant String := Dir & "/first.zip";
+      Second : constant String := Dir & "/second.zip";
+
+      --  Content that neither compresses nor repeats.
+      function Noise (Length : Positive) return String is
+         State : Interfaces.Unsigned_32 := 2_463_534_242;
+      begin
+         return Result : String (1 .. Length) do
+            for Ch of Result loop
+               State := State xor Interfaces.Shift_Left (State, 13);
+               State := State xor Interfaces.Shift_Right (State, 17);
+               State := State xor Interfaces.Shift_Left (State, 5);
+               Ch := Character'Val (Interfaces.Shift_Right (State, 24));
+            end loop;
+         end return;
+      end Noise;
+
+      Base     : constant String := Noise (2_000_000);
+      Inserted : constant String :=
+        Base (1 .. 1_000_001) & "a few new bytes" & Base (1_000_002 .. Base'Last) & [1 .. 1_200_000 => ASCII.NUL];
+      Again    : constant String := "new start" & Inserted;
+
+      procedure No_Leftovers (Name : String) is
+         Search : Ada.Directories.Search_Type;
+      begin
+         Ada.Directories.Start_Search (Search, Dir, "*.member.*");
+         Check (not Ada.Directories.More_Entries (Search), Name & " leaves no temporary files");
+         Ada.Directories.End_Search (Search);
+      end No_Leftovers;
+   begin
+      Ada.Directories.Create_Path (Source);
+      Write_Text (Secret, "correct horse");
+      Write_Text (Source & "/base.bin", Base);
+      Write_Text (Source & "/other.bin", Inserted);
+      Check (Run ([+"--compression=store", +"--dedup", +"--manifest", +"--list-json", +Full, +Source]),
+             "archive with similar files: " & To_String (Message));
+      Check (Contains (Message, "{""archive_path"": ""src/other.bin"", ""uncompressed_size"": 3200015}"),
+             "report names the assembled file");
+      Check (Ada.Directories.Size (Full) < 3_600_000, "similar files share their blocks");
+      No_Leftovers ("a full archive");
+      Check (Run ([+"--verify", +Full]), "archive with similar files verifies: " & To_String (Message));
+      Check
+        (Run ([+"--list", +Full]) and then Contains (Message, "src/other.bin")
+         and then not Contains (Message, ".backup/parts/"),
+         "listing has the assembled file and no parts");
+      Check
+        (Run ([+"--extract", +Full, +"--output-dir", +(Dir & "/full")])
+         and then Read_Text (Dir & "/full/src/base.bin") = Base
+         and then Read_Text (Dir & "/full/src/other.bin") = Inserted
+         and then not Ada.Directories.Exists (Dir & "/full/.backup"),
+         "archive with similar files restores: " & To_String (Message));
+
+      --  Blocks come from both files of the parent, and a hard link and a copy
+      --  share the result.
+      Write_Text (Source & "/base.bin", Again);
+      Write_Text (Source & "/copy.bin", Again);
+      Check (Hostkit.Fs.Create_Hard_Link (Source & "/base.bin", Source & "/link.bin"), "test hard link");
+      Check
+        (Run ([+"--dry-run", +"--dedup", +"--incremental-from", +Full, +"--incremental-delta", +First, +Source]),
+         "dry run with blocks: " & To_String (Message));
+      No_Leftovers ("a dry run");
+      Check
+        (Run ([+"--compression=store", +"--dedup", +"--incremental-from", +Full, +"--incremental-delta",
+               +First, +Source]),
+         "delta after an insertion: " & To_String (Message));
+      Check (Ada.Directories.Size (First) < 700_000, "a delta stores only the changed blocks");
+      Ada.Directories.Delete_File (Source & "/other.bin");
+      Write_Text (Source & "/copy.bin", Again & "end");
+      Check
+        (Run ([+"--dedup", +"--incremental-from", +First, +"--incremental-delta", +Second, +Source]),
+         "delta from assembled files: " & To_String (Message));
+      Check (Ada.Directories.Size (Second) < 700_000, "blocks are found two archives back");
+      Check (Run ([+"--verify", +Second]), "chain with blocks verifies: " & To_String (Message));
+      Check
+        (Run ([+"--extract", +Second, +"--output-dir", +(Dir & "/out")])
+         and then Read_Text (Dir & "/out/src/base.bin") = Again
+         and then Read_Text (Dir & "/out/src/copy.bin") = Again & "end"
+         and then Hostkit.Metadata.Same_File (Dir & "/out/src/base.bin", Dir & "/out/src/link.bin")
+         and then not Ada.Directories.Exists (Dir & "/out/src/other.bin"),
+         "chain with blocks restores: " & To_String (Message));
+      Check
+        (GNAT.OS_Lib."=" (GNAT.OS_Lib.File_Time_Stamp (Dir & "/out/src/base.bin"),
+                          GNAT.OS_Lib.File_Time_Stamp (Source & "/base.bin")),
+         "an assembled file gets its time");
+      Check
+        (Run ([+"--extract", +First, +"--output-dir", +(Dir & "/only"), +"--only", +"src/link.bin"])
+         and then Read_Text (Dir & "/only/src/link.bin") = Again
+         and then not Ada.Directories.Exists (Dir & "/only/src/base.bin"),
+         "one assembled file is restored alone: " & To_String (Message));
+      Check
+        (not Run ([+"--extract", +Second, +"--output-dir", +(Dir & "/out")])
+         and then Read_Text (Dir & "/out/src/base.bin") = Again,
+         "existing files stop the restore of an assembled file");
+      Check
+        (Run ([+"--extract", +Second, +"--output-dir", +(Dir & "/out"), +"--overwrite"])
+         and then Read_Text (Dir & "/out/src/base.bin") = Again,
+         "assembled files replace existing ones: " & To_String (Message));
+      Check
+        (Run ([+"--incremental-from", +Second, +"--incremental-delta", +(Dir & "/third.zip"), +Source])
+         and then Run ([+"--extract", +(Dir & "/third.zip"), +"--output-dir", +(Dir & "/third")])
+         and then Read_Text (Dir & "/third/src/copy.bin") = Again & "end",
+         "a delta without --dedup keeps assembled files: " & To_String (Message));
+
+      Check
+        (Run ([+"--dedup", +"--encrypt", +"--password-file", +Secret, +(Dir & "/locked.zip"), +Source]),
+         "encrypted archive with blocks: " & To_String (Message));
+      Write_Text (Source & "/base.bin", Inserted);
+      Check
+        (Run ([+"--dedup", +"--encrypt", +"--password-file", +Secret, +"--incremental-from", +(Dir & "/locked.zip"),
+               +"--incremental-delta", +(Dir & "/locked2.zip"), +Source])
+         and then Run ([+"--extract", +(Dir & "/locked2.zip"), +"--password-file", +Secret,
+                        +"--output-dir", +(Dir & "/locked")])
+         and then Read_Text (Dir & "/locked/src/base.bin") = Inserted
+         and then Read_Text (Dir & "/locked/src/copy.bin") = Again & "end",
+         "encrypted chain with blocks: " & To_String (Message));
+      Check (Ada.Directories.Size (Dir & "/locked2.zip") < 700_000, "encrypted delta stores only changed blocks");
+      No_Leftovers ("an encrypted delta");
+
+      Ada.Directories.Create_Path (Dir & "/reserved/.backup/parts");
+      Write_Text (Dir & "/reserved/.backup/parts/1", "mine");
+      Check
+        (not Run ([+"--dedup", +(Dir & "/x.zip"), +(Dir & "/reserved/.backup")])
+         and then Contains (Message, "reserved for delta archives"),
+         "a file with the name of a part is refused: " & To_String (Message));
+   end Test_Blocks;
+
    procedure Test_Links_Copies_And_Holes is
       Dir     : constant String := Root & "/copies";
       Source  : constant String := Dir & "/src";
@@ -1403,6 +1534,37 @@ procedure Backup_Incremental_Tests is
          Refused (Head & "copy c" & ASCII.LF & "from-stored stored.txt" & ASCII.LF & "content 1" & ASCII.LF & Tail,
                   "bad number", "short number list");
 
+         declare
+            Head_3 : constant String :=
+              "backup-delta-v3" & ASCII.LF & "no-parent" & ASCII.LF & "stored stored.txt" & ASCII.LF;
+            SHA    : constant String := "sha256 " & [1 .. 64 => '0'] & ASCII.LF;
+            Meta   : constant String :=
+              "metadata 0 33 0 0 0 0 0" & ASCII.LF & "xattrs=" & ASCII.LF & "link=" & ASCII.LF;
+            function Assembled (Size, Piece : String) return String is
+              (Head_3 & "assembled c" & ASCII.LF & "content 1 " & Size & " 1" & ASCII.LF & SHA & Meta & Piece & ASCII.LF
+               & "end" & ASCII.LF);
+         begin
+            Refused (Assembled ("7", "from-stored 0 7 other"), "piece without a source", "piece of a missing entry");
+            Refused (Assembled ("7", "from-parent 0 7 stored.txt"), "piece without a source",
+                     "piece from a missing parent");
+            Refused (Assembled ("7", "from-stored 1 7 stored.txt"), "outside its file", "piece past the end");
+            Refused (Assembled ("7", "from-stored 9999999999999999999 2 stored.txt"), "outside its file",
+                     "piece with a huge offset");
+            Refused (Assembled ("9", "from-stored 0 7 stored.txt"), "do not add up", "missing pieces");
+            Refused (Head_3 & "part elsewhere" & ASCII.LF & "end" & ASCII.LF, "bad part name",
+                     "part outside its folder");
+            Refused (Head_3 & "part .backup/parts/1" & ASCII.LF & "end" & ASCII.LF, "does not match",
+                     "part that is not in the archive");
+
+            --  Only the restored file shows that its content is not the recorded one.
+            Write_Index_Archive (Bad, Assembled ("7", "from-stored 0 7 stored.txt"));
+            Check
+              (not Run ([+"--extract", +Bad, +"--output-dir", +(Dir & "/wrong-sum")])
+               and then Contains (Message, "does not match its SHA-256")
+               and then not Ada.Directories.Exists (Dir & "/wrong-sum/c"),
+               "an assembled file with other content is removed: " & To_String (Message));
+         end;
+
          --  The parent claims that stored.txt has the SHA-256 of "abc".
          Write_Index_Archive
            (Dir & "/wrong.zip",
@@ -1545,6 +1707,7 @@ begin
    Test_Prior_Path_Now_Skipped_Supersedes_Removed;
    Test_Delta_Chain;
    Test_Links_Copies_And_Holes;
+   Test_Blocks;
    Test_Times_And_Modes;
    Test_Private_Files;
 

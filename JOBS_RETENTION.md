@@ -70,7 +70,7 @@ format=backup-job-v1
 | `incremental_from_manifest` | no | existing ordinary manifest file | Plan against a previous manifest. Mutually exclusive with `incremental_from`. |
 | `incremental_delta` | no | `true`, `false` | Store only changes. See [delta backups](#delta-backups). Default is `false`. |
 | `full_every` | no | positive count | Archives per delta chain before a new full one. Default is 7. Requires `incremental_delta=true`. |
-| `dedup` | no | `true`, `false` | Store files with equal content once. See [duplicate files](README.md#duplicate-files). With `incremental_from` it requires `incremental_delta=true`. Default is `false`. |
+| `dedup` | no | `true`, `false` | Store equal files, and equal blocks of large files, once. See [duplicate files](README.md#duplicate-files). With `incremental_from` it requires `incremental_delta=true`. Default is `false`. |
 | `encrypt` | no | `true`, `false` | Create an encrypted archive envelope. Requires a password source. |
 | `password_file` | conditional | existing ordinary file | Password source for encrypted archive creation or encrypted prior archives. |
 | `password_env` | conditional | non-empty environment variable name | Environment password source. |

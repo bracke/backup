@@ -30,6 +30,9 @@ changes are in `git log`.
   Until now `--exclude` was accepted there but had no effect.
 - `--dedup` stores files with equal content once. Deltas also reuse content that a
   parent archive holds under another name.
+- With `--dedup`, large files are also compared block by block. A small change to a
+  large file, or an insertion in the middle, no longer stores the whole file again.
+- Help and common error messages in German and Danish.
 - Hard links are restored as hard links, and blocks of zeros as holes.
 - `backup_desktop`, a window for Proton Drive sync, and `backup_tray`, a Windows
   notification area icon. They replace the Python and PowerShell examples.

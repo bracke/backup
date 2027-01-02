@@ -1085,7 +1085,6 @@ begin
       end if;
    end;
 
-
    --  The index of a large backup must not have to fit on the stack.
    declare
       Entries : Backup.Zip.Source_Entry_Vectors.Vector;

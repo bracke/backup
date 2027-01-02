@@ -1,6 +1,7 @@
 with Ada.Calendar;
 with Ada.Directories;
 with Ada.Streams.Stream_IO;
+with Ada.Strings.Fixed;
 with Interfaces;
 
 with Hostkit.Durability;
@@ -751,6 +752,20 @@ package body Backup.Workflow is
                     & Decimal (Index.Copies (Position).Size) & "}");
          end loop;
          Append (Text, ASCII.LF & "  ]," & ASCII.LF);
+         Append (Text, "  " & Q ("assembled_entries") & ": [");
+         First := True;
+         for Position in Index.Assembled.Iterate loop
+            declare
+               File : Backup.Deltas.Assembled_File renames Index.Assembled.Constant_Reference (Position);
+            begin
+               Append (Text, (if First then "" else ",") & ASCII.LF);
+               First := False;
+               Append (Text, "    {" & Q ("archive_path") & ": "
+                       & Q (Backup.Deltas.Assembled_Maps.Key (Position)));
+               Append (Text, ", " & Q ("uncompressed_size") & ": " & Decimal (File.Size) & "}");
+            end;
+         end loop;
+         Append (Text, ASCII.LF & "  ]," & ASCII.LF);
       end if;
 
       Append (Text, "  " & Q ("symlink_entries") & ": [" & ASCII.LF);
@@ -802,6 +817,7 @@ package body Backup.Workflow is
       Manifest_Status : Backup.Manifest.Build_Result;
       Incremental_Plan : Backup.Incremental.Plan;
       Index        : Backup.Deltas.Delta_Index;
+      Parts        : Backup.Deltas.Part_Files;
       --  With deduplication, Report.Entries keeps only what is stored.
       All_Entries  : Backup.Scanner.Entry_Vectors.Vector;
       Incremental_Status : Backup.Incremental.Plan_Status;
@@ -1119,15 +1135,25 @@ package body Backup.Workflow is
          return Execution_Size_Limit_Exceeded;
       end if;
 
-      if (for some Item of Report.Entries =>
-            Backup.Paths.To_String (Item.Archive_Path) = Backup.Deltas.Index_Path)
-      then
-         Diagnostic := To_Unbounded_String
-           ("archive path is reserved for delta archives: " & Backup.Deltas.Index_Path);
-         return Execution_Scan_Failed;
-      end if;
+      for Item of Report.Entries loop
+         declare
+            Path : constant String := Backup.Paths.To_String (Item.Archive_Path);
+         begin
+            if Path = Backup.Deltas.Index_Path
+              or else
+                (Config.Deduplicate
+                 and then Ada.Strings.Fixed.Index (Path, Backup.Deltas.Parts_Folder) = Path'First)
+            then
+               Diagnostic := To_Unbounded_String ("archive path is reserved for delta archives: " & Path);
+               return Execution_Scan_Failed;
+            end if;
+         end;
+      end loop;
 
       All_Entries := Report.Entries;
+      if not Config.Dry_Run then
+         Backup.Deltas.Prepare (Parts, To_String (Config.Output_Path));
+      end if;
       if Config.Incremental_Delta then
          if not Backup.Deltas.Select_Changes
            (Parent_Path => To_String (Config.Incremental_From_Archive),
@@ -1137,6 +1163,7 @@ package body Backup.Workflow is
             Entries     => Report.Entries,
             Plan        => Incremental_Plan,
             Index       => Index,
+            Parts       => Parts,
             Diagnostic  => Diagnostic)
          then
             return Execution_Incremental_Failed;
@@ -1166,7 +1193,7 @@ package body Backup.Workflow is
 
       --  A dry run reports every file as it would be included.
       if Config.Deduplicate and then not Config.Incremental_Delta and then not Config.Dry_Run
-        and then not Backup.Deltas.Select_Distinct (Report.Entries, Index, Diagnostic)
+        and then not Backup.Deltas.Select_Distinct (Report.Entries, Index, Parts, Diagnostic)
       then
          return Execution_Scan_Failed;
       end if;

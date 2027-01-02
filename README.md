@@ -143,28 +143,36 @@ chains and prune old ones automatically.
 ## Duplicate Files
 
 `--dedup` stores files with equal content once. Files match by SHA-256 of their
-whole content, whatever their names:
+whole content, whatever their names. Files of 256 KiB and more are also split into
+blocks, of 128 KiB on average, and blocks that another file already has are not
+stored again:
 
 ```sh
 backup --dedup ARCHIVE.zip INPUT
 backup --dedup --incremental-from monday.zip --incremental-delta tuesday.zip INPUT
 ```
 
-With `--incremental-delta`, a file that an earlier archive of the chain holds
-under another name is not stored again, so a renamed or moved file takes almost
-no space. This needs parents that were also made with `--dedup`.
+With `--incremental-delta`, content that an earlier archive of the chain holds is
+not stored again. A renamed or moved file takes almost no space, and a large file
+with a small change only takes the blocks around the change, also when bytes were
+inserted or removed. This needs parents that were also made with `--dedup`.
 
-- Only `backup` can restore the duplicates. Other ZIP tools see each content
-  once, under its first name, and the index at `.backup/delta-index`. Versions
+- Only `backup` can restore the duplicates and the files that are put together
+  from blocks. Other ZIP tools see each content once, under its first name, the
+  index at `.backup/delta-index` and new blocks below `.backup/parts/`. Versions
   of `backup` without this feature refuse the archive.
-- `--verify`, `--extract`, `--list` and the catalog cover the duplicates. Each
-  one is restored as a separate file with its own time, mode and owner.
-- Every file is read once more to compute its hash.
-- A large file with a small change is still stored again in full.
+- `--verify`, `--extract`, `--list` and the catalog cover these files. Each
+  one is restored as a separate file with its own time, mode and owner. A file
+  made from blocks is removed again if it does not match its SHA-256.
+- A file is put together from blocks only if at least a tenth of it is stored
+  elsewhere. Compressed or encrypted files usually change completely with every
+  edit, so they gain nothing.
+- Every file is read once more to compute its hashes. New blocks of changed files
+  are first written to a private temporary folder beside the archive.
 - `--dedup` only works when creating an archive. With `--incremental-from` it
   also requires `--incremental-delta`. A `--dry-run` without a delta lists all
   files and does not look for duplicates.
-- If a file with duplicates changes while the archive is written, the backup
+- If a file that others rely on changes while the archive is written, the backup
   stops. Run it again.
 
 ## Hard Links and Sparse Files

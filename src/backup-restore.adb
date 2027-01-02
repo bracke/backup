@@ -7,6 +7,7 @@ with Interfaces;
 with Zlib;
 
 with Hostkit.Fs;
+with Http_Client.Crypto;
 
 with Backup.Deltas;
 with Backup.Encryption;
@@ -440,6 +441,8 @@ package body Backup.Restore is
       Destination : Unbounded_String;
       Crc32       : Unsigned_32;
       Size        : Unsigned_64;
+      --  Archive path of an assembled file that is not complete yet, or empty.
+      Assembled   : Unbounded_String;
    end record;
 
    package Written_Maps is new Ada.Containers.Indefinite_Ordered_Maps
@@ -534,6 +537,199 @@ package body Backup.Restore is
       end if;
    end Finish;
 
+   --  Files that several archive entries are put together for. They exist under
+   --  their final names, but are complete only when every archive was read.
+   package Name_Vectors is new Ada.Containers.Indefinite_Vectors (Positive, String);
+
+   type Pending_File is record
+      Item        : Backup.Verify.Verified_Entry;
+      Destination : Unbounded_String;
+      --  Hard links made to it meanwhile.
+      Links       : Name_Vectors.Vector;
+   end record;
+
+   package Pending_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type     => String,
+      Element_Type => Pending_File);
+
+   procedure Discard (Pending : in out Pending_Maps.Map) is
+   begin
+      for File of Pending loop
+         Remove_Partial_File (To_String (File.Destination));
+         for Name of File.Links loop
+            Remove_Partial_File (Name);
+         end loop;
+      end loop;
+      Pending.Clear;
+   end Discard;
+
+   --  Create Dest for content that only the owner may read as such from the
+   --  start. Its mode is set at the end.
+   procedure Create_Destination
+     (File : in out File_Type;
+      Dest : String;
+      Item : Backup.Verify.Verified_Entry)
+   is
+   begin
+      if Shift_Right (Item.External_Attrs, 16) /= 0
+        and then (Shift_Right (Item.External_Attrs, 16) and 8#077#) = 0
+        and then not Ada.Directories.Exists (Dest)
+        and then not Backup.Private_Files.Reserve (Dest)
+      then
+         raise Use_Error;
+      end if;
+      Create (File, Out_File, Dest, Form => "shared=no");
+   end Create_Destination;
+
+   --  Create an assembled file with its final size and without content.
+   procedure Start_Assembled
+     (Pending : in out Pending_Maps.Map;
+      Written : in out Written_Maps.Map;
+      Item    : Backup.Verify.Verified_Entry;
+      Dest    : String)
+   is
+      File : File_Type;
+   begin
+      Ada.Directories.Create_Path (Parent_Directory (Dest));
+      Create_Destination (File, Dest, Item);
+      --  Known before anything can fail, so that the file is removed then.
+      Pending.Insert (To_String (Item.Archive_Path), (Item, To_Unbounded_String (Dest), others => <>));
+      Write (File, Zero_Block (1 .. 1), Ada.Streams.Stream_IO.Count (Item.Uncompressed_Size));
+      Close (File);
+      if not Written.Contains (Link_Group (Item)) then
+         Written.Insert
+           (Link_Group (Item),
+            (To_Unbounded_String (Dest), Item.Crc32, Item.Uncompressed_Size, Item.Archive_Path));
+      end if;
+   exception
+      when others =>
+         if Is_Open (File) then
+            Close (File);
+         end if;
+         raise;
+   end Start_Assembled;
+
+   --  Decode one archive entry and write its blocks to the assembled files.
+   procedure Write_Fragments
+     (Data       : Image;
+      Source     : Backup.Deltas.Fragment_Source;
+      Pending    : Pending_Maps.Map;
+      Diagnostic : out Unbounded_String;
+      Ok         : out Boolean)
+   is
+      Stored   : Backup.Verify.Verified_Entry renames Source.Stored;
+      Name     : constant String := To_String (Stored.Archive_Path);
+      First    : Stream_Element_Offset;
+      Crc      : Unsigned_32;
+      Size     : Unsigned_64;
+      Result   : Decode_Status;
+      Position : Unsigned_64 := 0;
+      --  Fragments before this one are complete.
+      Next     : Positive := Source.Fragments.First_Index;
+      Output   : File_Type;
+      Opened   : Unbounded_String;
+
+      procedure Write_Range (Path : Unbounded_String; Target : Unsigned_64; Bytes : Stream_Element_Array) is
+         Writer : Sparse_Writer;
+      begin
+         if Opened /= Path then
+            if Is_Open (Output) then
+               Close (Output);
+            end if;
+            Open (Output, Append_File, To_String (Pending.Element (To_String (Path)).Destination),
+                  Form => "shared=no");
+            Set_Mode (Output, Out_File);
+            Opened := Path;
+         end if;
+         Writer.Start := Ada.Streams.Stream_IO.Count (Target) + 1;
+         Put (Writer, Output, Bytes);
+         Flush (Writer, Output);
+      end Write_Range;
+
+      procedure Distribute (Bytes : Stream_Element_Array) is
+         Past : constant Unsigned_64 := Position + Bytes'Length;
+      begin
+         for Number in Next .. Source.Fragments.Last_Index loop
+            declare
+               Part : Backup.Deltas.Fragment renames Source.Fragments.Constant_Reference (Number);
+               From : constant Unsigned_64 := Unsigned_64'Max (Part.Offset, Position);
+               To   : constant Unsigned_64 := Unsigned_64'Min (Part.Offset + Part.Length, Past);
+            begin
+               exit when Part.Offset >= Past;
+               if From < To and then Pending.Contains (To_String (Part.Path)) then
+                  Write_Range
+                    (Part.Path, Part.Target + (From - Part.Offset),
+                     Bytes
+                       (Bytes'First + Stream_Element_Offset (From - Position)
+                        .. Bytes'First + Stream_Element_Offset (To - Position) - 1));
+               end if;
+               if Number = Next and then Part.Offset + Part.Length <= Past then
+                  Next := Next + 1;
+               end if;
+            end;
+         end loop;
+         Position := Past;
+      end Distribute;
+
+      --  The decoder passes on small pieces. Collect them, to write less often and
+      --  to see long runs of zeros.
+      Buffer : Stream_Element_Array (1 .. 16 * Hole_Size);
+      Used   : Stream_Element_Offset := 0;
+
+      procedure Consume (Bytes : Stream_Element_Array) is
+         From  : Stream_Element_Offset := Bytes'First;
+         Count : Stream_Element_Offset;
+      begin
+         while From <= Bytes'Last loop
+            Count := Stream_Element_Offset'Min (Buffer'Last - Used, Bytes'Last - From + 1);
+            Buffer (Used + 1 .. Used + Count) := Bytes (From .. From + Count - 1);
+            Used := Used + Count;
+            From := From + Count;
+            if Used = Buffer'Last then
+               Distribute (Buffer);
+               Used := 0;
+            end if;
+         end loop;
+      end Consume;
+   begin
+      Ok := False;
+      if not Local_Payload_First (Data, Stored, First)
+        or else (U16_At (Data, Stream_Element_Offset (Stored.Local_Offset) + 6) and 1) /= 0
+      then
+         Diagnostic := To_Unbounded_String ("local payload could not be located for " & Name);
+         return;
+      end if;
+      Decode
+        (Data,
+         (First             => First,
+          Compressed_Size   => Stored.Compressed_Size,
+          Uncompressed_Size => Stored.Uncompressed_Size,
+          Method            => Stored.Method,
+          AES_Strength      => 0,
+          Flags             => U16_At (Data, Stream_Element_Offset (Stored.Local_Offset) + 6),
+          Crc32             => Stored.Crc32,
+          Dos_Time          => Stored.Dos_Time),
+         "", Consume'Access, Crc, Size, Result);
+      if Used > 0 then
+         Distribute (Buffer (1 .. Used));
+      end if;
+      if Is_Open (Output) then
+         Close (Output);
+      end if;
+      Ok := Result = Decode_Ok and then Crc = Stored.Crc32 and then Size = Stored.Uncompressed_Size;
+      if not Ok then
+         Diagnostic := To_Unbounded_String ("restored payload CRC32 or size mismatch for " & Name);
+      end if;
+   exception
+      when Error : others =>
+         if Is_Open (Output) then
+            Close (Output);
+         end if;
+         Diagnostic := To_Unbounded_String
+           ("failed to restore blocks of " & Name & ": " & Ada.Exceptions.Exception_Message (Error));
+         Ok := False;
+   end Write_Fragments;
+
    function Selected_For_Restore
      (Config       : Backup.CLI.Configuration;
       Archive_Path : String)
@@ -575,6 +771,9 @@ package body Backup.Restore is
             Result.Append (Layer.Targets.Element (To_String (Stored.Archive_Path)));
          end if;
       end loop;
+      for Item of Layer.Assembled loop
+         Result.Append (Item);
+      end loop;
       return Result;
    end Targets_Of;
 
@@ -585,6 +784,7 @@ package body Backup.Restore is
      (Config     : Backup.CLI.Configuration;
       Layer      : access constant Backup.Deltas.Layer;
       Written    : in out Written_Maps.Map;
+      Pending    : in out Pending_Maps.Map;
       Is_Delta   : out Boolean;
       Report     : out Restore_Report;
       Diagnostic : out Unbounded_String)
@@ -608,6 +808,26 @@ package body Backup.Restore is
             Temporary_Work_Archive := False;
          end if;
       end Cleanup_Temporary;
+
+      --  Make Dest from an earlier file, or start it if it has to be assembled.
+      --  False if its content is an entry of this archive.
+      function Made_Otherwise (Item : Backup.Verify.Verified_Entry; Dest : String) return Boolean is
+      begin
+         if Restore_As_Link (Written, Item, Dest) then
+            declare
+               First : constant Written_File := Written.Element (Link_Group (Item));
+            begin
+               if Length (First.Assembled) > 0 then
+                  Pending.Reference (To_String (First.Assembled)).Links.Append (Dest);
+               end if;
+            end;
+            return True;
+         elsif Layer /= null and then Layer.Assembled.Contains (To_String (Item.Archive_Path)) then
+            Start_Assembled (Pending, Written, Item, Dest);
+            return True;
+         end if;
+         return False;
+      end Made_Otherwise;
    begin
       Report := (Status       => Restore_Internal_Error,
                  Dry_Run      => Config.Dry_Run,
@@ -1073,7 +1293,7 @@ package body Backup.Restore is
 
                      if not Config.Dry_Run
                        and then not Ada.Directories.Exists (Dest)
-                       and then not Restore_As_Link (Written, Item, Dest)
+                       and then not Made_Otherwise (Item, Dest)
                      then
                         Ada.Directories.Create_Path (Parent);
                         if not Local_Payload_First (Data, Item, Payload_First) then
@@ -1083,16 +1303,7 @@ package body Backup.Restore is
                            Cleanup_Temporary;
                            return Restore_Read_Error;
                         end if;
-                        --  A file that only its owner may read must not be open to others
-                        --  while it is written. Its mode is set at the end.
-                        if Shift_Right (Item.External_Attrs, 16) /= 0
-                          and then (Shift_Right (Item.External_Attrs, 16) and 8#077#) = 0
-                          and then not Ada.Directories.Exists (Dest)
-                          and then not Backup.Private_Files.Reserve (Dest)
-                        then
-                           raise Use_Error;
-                        end if;
-                        Create (Output_File, Out_File, Dest, Form => "shared=no");
+                        Create_Destination (Output_File, Dest, Item);
                         declare
                            Name      : constant String := To_String (Item.Archive_Path);
                            Local     : constant Stream_Element_Offset :=
@@ -1188,7 +1399,7 @@ package body Backup.Restore is
                         if not Written.Contains (Link_Group (Item)) then
                            Written.Insert
                              (Link_Group (Item),
-                              (To_Unbounded_String (Dest), Item.Crc32, Item.Uncompressed_Size));
+                              (To_Unbounded_String (Dest), Item.Crc32, Item.Uncompressed_Size, others => <>));
                         end if;
                      end if;
                   exception
@@ -1207,6 +1418,19 @@ package body Backup.Restore is
                end if;
             end if;
          end loop;
+
+         if Layer /= null then
+            for Source of Layer.Sources loop
+               if (for some Part of Source.Fragments => Pending.Contains (To_String (Part.Path))) then
+                  Write_Fragments (Data, Source, Pending, Diagnostic, Read_Ok);
+                  if not Read_Ok then
+                     Report.Status := Restore_Write_Error;
+                     Cleanup_Temporary;
+                     return Restore_Write_Error;
+                  end if;
+               end if;
+            end loop;
+         end if;
       end;
 
       Report.Status := Restore_Ok;
@@ -1235,8 +1459,9 @@ package body Backup.Restore is
       Status   : Restore_Status;
       Chain    : Backup.Deltas.Chain;
       Written  : Written_Maps.Map;
+      Pending  : Pending_Maps.Map;
    begin
-      Status := Extract_One (Config, null, Written, Is_Delta, Report, Diagnostic);
+      Status := Extract_One (Config, null, Written, Pending, Is_Delta, Report, Diagnostic);
       if Status /= Restore_Ok or else not Is_Delta then
          return Status;
       end if;
@@ -1256,19 +1481,41 @@ package body Backup.Restore is
             Layer_Config : Backup.CLI.Configuration := Config;
             Layer_Report : Restore_Report;
          begin
-            if not Layer.Targets.Is_Empty then
+            if not (Layer.Targets.Is_Empty and then Layer.Sources.Is_Empty and then Layer.Assembled.Is_Empty) then
                Layer_Config.Output_Path := Layer.Archive_Path;
                Status := Extract_One
-                 (Layer_Config, Layer'Access, Written, Is_Delta, Layer_Report, Diagnostic);
+                 (Layer_Config, Layer'Access, Written, Pending, Is_Delta, Layer_Report, Diagnostic);
                Report.Items.Append (Layer_Report.Items);
                Report.Status := Status;
                if Status /= Restore_Ok then
+                  Discard (Pending);
                   Diagnostic := Layer.Archive_Path & ": " & Diagnostic;
                   return Status;
                end if;
             end if;
          end;
       end loop;
+
+      for Position in Pending.Iterate loop
+         declare
+            Path : constant String := Pending_Maps.Key (Position);
+            File : Pending_File renames Pending.Constant_Reference (Position);
+            Dest : constant String := To_String (File.Destination);
+         begin
+            if Unsigned_64 (Ada.Directories.Size (Dest)) /= File.Item.Uncompressed_Size
+              or else Http_Client.Crypto.Digest_File_SHA256_Hex (Dest) /= Chain.Digests.Element (Path)
+            then
+               Report.Status := Restore_Crc_Mismatch;
+               Diagnostic := To_Unbounded_String ("restored content does not match its SHA-256: " & Path);
+               exit;
+            end if;
+            Apply_File_Metadata (Dest, File.Item);
+         end;
+      end loop;
+      if Report.Status = Restore_Crc_Mismatch then
+         Discard (Pending);
+         return Report.Status;
+      end if;
       Diagnostic := To_Unbounded_String ("archive extraction ok");
       return Restore_Ok;
    end Extract_Archive;
